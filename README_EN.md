@@ -14,7 +14,7 @@
 ## 📌 Quick Track Routing
 
 - 🟢 **Just want the optimization**: grab [`sm75-v248.patch`](sm75-v248.patch) and `git am` it onto Strata `0ad1f3d24` (v0.2.48 / engine 0.1.100).
-- 🔵 **Want the full code**: [`yd19911106/Strata` branch `nemochonk-sm75-v248`](https://github.com/yd19911106/Strata/tree/nemochonk-sm75-v248), one clean commit `900e7360d` (engine optimization + updated bilingual guide).
+- 🔵 **Want the full code**: [`yd19911106/Strata` branch `nemochonk-sm75-v248`](https://github.com/yd19911106/Strata/tree/nemochonk-sm75-v248), two clean commits (`900e7360d` engine optimization + updated bilingual guide; `f3d9003b` TC75 in the TP=2 path).
 - 📖 **Why it is faster**: [`docs/NEMOCHONK_SM75_OPT.md`](docs/NEMOCHONK_SM75_OPT.md) — bottleneck analysis, changes, porting notes, tunable variables.
 - 🧭 **Upstream status**: PR [#12816](https://github.com/Niko1221/Strata/pull/12816) (head retargeted to the v0.2.48 commit `900e7360d`) and scope approval issue [#12881](https://github.com/Niko1221/Strata/issues/12881) are open for maintainer review.
 
@@ -70,7 +70,7 @@ All `NCX_*` switches introduced by the patch default to the fast path (`NCX_IQ_T
 
 | File | Description |
 |---|---|
-| `sm75-v248.patch` | **Current v0.2.48 patch** (12 source files, +1734 / −63 lines, plus the updated guide; full commit message, `git am` ready) |
+| `sm75-v248.patch` | **Current v0.2.48 patch** (12 source files, +1734 / −63 lines, plus the updated guide; 2 commits with full messages, `git am` ready) |
 | `x99_ncx_opt_build37.patch` | Historical patch (v0.2.44 / engine 0.1.96, kept for reference) |
 | `docs/NEMOCHONK_SM75_OPT.md` | Chinese-first bilingual guide (v0.2.48 edition): design, porting notes, build/patch usage, variables, benchmarks |
 | `docs/power_sweep_100_300W.csv` | Historical power sweep (v0.2.44 era, 21 steps 100–300 W per GPU; reference only, not re-run on v0.2.48) |

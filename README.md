@@ -14,7 +14,7 @@
 ## 📌 快速导航（下载前先看）
 
 - 🟢 **只想应用优化**：下载 [`sm75-v248.patch`](sm75-v248.patch)，在 Strata `0ad1f3d24`（v0.2.48 / engine 0.1.100）上 `git am` 即可，见下方「快速开始」。
-- 🔵 **想直接看完整代码**：[`yd19911106/Strata` 分支 `nemochonk-sm75-v248`](https://github.com/yd19911106/Strata/tree/nemochonk-sm75-v248)，单个干净提交 `900e7360d`（引擎优化 + 新版双语说明）。
+- 🔵 **想直接看完整代码**：[`yd19911106/Strata` 分支 `nemochonk-sm75-v248`](https://github.com/yd19911106/Strata/tree/nemochonk-sm75-v248)，两个干净提交（`900e7360d` 引擎优化 + 新版双语说明；`f3d9003b` TP=2 路径的 TC75 支持）。
 - 📖 **想知道为什么快**：[`docs/NEMOCHONK_SM75_OPT.md`](docs/NEMOCHONK_SM75_OPT.md) —— 中文在前的双语技术说明，包含瓶颈分析、各项改动、环境变量表、v0.2.48 移植备注。
 - 🧭 **上游状态**：已向 `Niko1221/Strata` 提交 PR [#12816](https://github.com/Niko1221/Strata/pull/12816)（head 分支已切到 v0.2.48 提交 `900e7360d`）与 scope 审批 issue [#12881](https://github.com/Niko1221/Strata/issues/12881)，等待维护者审核。
 
@@ -70,7 +70,7 @@ git am /path/to/sm75-v248.patch
 
 | 文件 | 说明 |
 |---|---|
-| `sm75-v248.patch` | **v0.2.48 当前版补丁**（12 个源码文件，+1734 / −63 行，另含新版文档；带完整提交说明，`git am` 可直接用） |
+| `sm75-v248.patch` | **v0.2.48 当前版补丁**（12 个源码文件，+1734 / −63 行，另含新版文档；2 个提交的完整说明，`git am` 可直接用） |
 | `x99_ncx_opt_build37.patch` | 历史版本补丁（v0.2.44 / engine 0.1.96，保留供参考） |
 | `docs/NEMOCHONK_SM75_OPT.md` | 中文在前的双语技术说明（v0.2.48 版）：优化思路、移植备注、构建/补丁用法、环境变量、实测数据 |
 | `docs/power_sweep_100_300W.csv` | 历史功耗扫描数据（v0.2.44 时期，双卡 100–300 W 每 10 W 一档 21 档；仅作参考，v0.2.48 未重测） |
