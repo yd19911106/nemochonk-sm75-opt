@@ -1,0 +1,2623 @@
+From 900e7360de24e5930c9a9a97943fe4632370e402 Mon Sep 17 00:00:00 2001
+From: yd19911106 <yd19911106@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 02:55:32 +0800
+Subject: [PATCH] nemochonk(sm_75): sm_75 optimizations for v0.2.48 (engine
+ 0.1.100)
+
+Port of the sm_75 (Turing, RTX 2080 Ti) optimization set onto upstream
+v0.2.48 (0ad1f3d24). 12 files under engine/src/nemochonk/, +1734/-63,
+plus docs/NEMOCHONK_SM75_OPT.md.
+
+- TC75: sm_75 INT8 IMMA (m8n8k16 s8) expert prefill kernel with fused
+  on-the-fly IQ decoding (NCX_IQ_TC75=1; up to 64 token-expert pairs per
+  work item, w1+w2), replacing dequantize + FP16 GEMM on sm_75.
+- DSA MQA prefill: split-KV (NCX_MQA_SPLIT=2) and dense causal attention
+  on cuBLAS fp16 Tensor Cores for kv_len <= 4096 (NCX_MQA_DENSE=1).
+- sm_75 trunk fused IQ decode + vectorized BF16->FP16 + GDP six-input
+  GEMV (NCX_IQ_FULL, NCX_GDP_EXP).
+- GDP prefill recurrence v2 with fp16 scratch (NCX_GDP_REC2=1).
+- peer_pool device-side early expert dispatch / peer prefill pipeline
+  (NCX_PEER_EARLY=1, NCX_PEER_EARLY_SPLIT=1).
+- Fix TC75 on models whose expert codecs vary per layer: restore the two
+  set_iq_host_codes() calls in ncx_peer.cu (PeerExperts::dispatch and
+  PeerExperts::dispatch_slice) and make the host codec pair thread_local,
+  so the peer device thread never launches TC75 with the previous layer's
+  codec (which made TC75 skip every work item and left stale sc.y).
+
+Measured on 2x RTX 2080 Ti 22G (sm_75, 72 SM + Tensor-rate unlock, 160 W,
+MTP on, 2918-token prefill probe): stock 0.1.100 = 987 tok/s prefill,
+this patch = 2011 tok/s (~2.04x); decode ~128 tok/s (400-token request
+in 3.13 s). TC75 vs dp4a max abs diff 8.5e-6..1.9e-5 over 230 pairs;
+chat outputs unchanged.
+---
+ docs/NEMOCHONK_SM75_OPT.md                   | 260 ++++++++++++
+ engine/src/nemochonk/nc_kernels.cu           | 130 +++++-
+ engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh | 234 +++++++++-
+ engine/src/nemochonk/ncx/ncx_iq_codec.cuh    |  16 +-
+ engine/src/nemochonk/ncx/ncx_iq_experts.cuh  | 425 +++++++++++++++++++
+ engine/src/nemochonk/ncx/ncx_iq_trunk.cuh    | 423 ++++++++++++++++--
+ engine/src/nemochonk/ncx/ncx_kernels.cu      | 312 +++++++++++++-
+ engine/src/nemochonk/ncx/ncx_kernels.hpp     |  18 +-
+ engine/src/nemochonk/ncx/ncx_main.cu         | 116 ++++-
+ engine/src/nemochonk/ncx/ncx_oldtc.cuh       |  77 +++-
+ engine/src/nemochonk/ncx/ncx_peer.cu         |  38 +-
+ engine/src/nemochonk/ncx/ncx_peer.hpp        |   1 +
+ engine/src/nemochonk/ncx/ncx_serve.inc       |   7 +
+ 13 files changed, 1994 insertions(+), 63 deletions(-)
+ create mode 100644 docs/NEMOCHONK_SM75_OPT.md
+
+diff --git a/docs/NEMOCHONK_SM75_OPT.md b/docs/NEMOCHONK_SM75_OPT.md
+new file mode 100644
+index 000000000..6b2844969
+--- /dev/null
++++ b/docs/NEMOCHONK_SM75_OPT.md
+@@ -0,0 +1,260 @@
++# RTX 2080 Ti / 20 系（Turing, sm_75）NemoChonk 速度优化说明（v0.2.48 / engine 0.1.100 移植版）
++
++> 本文中文在前，English version follows below.
++
++## 一、这份补丁做什么
++
++针对 Strata 原生 `nemochonk` 引擎运行 **GSQ-RCO-IQ3_S** 系列 GGUF 模型时，在 **NVIDIA RTX 2080 Ti 及 GeForce 20 系（Turing, sm_75）** 上的速度优化。
++
++- 基线：上游 `v0.2.48`（commit `0ad1f3d24`，engine 0.1.100）。本分支直接基于该提交，无 rebase 冲突。
++- 改动范围：仅 `engine/src/nemochonk/` 下 **12 个文件，+1734 / −63 行**（另有本说明文档）；不引入第三方 Tensor 库，不改模型权重格式，输出数值语义不变（核心累加均为 fp32，新增项均经内核级数值校验）。
++- 分支：`nemochonk-sm75-v248`（`yd19911106/Strata`）。
++- 实测模型：`NemoChonk-Nano-95B-A7B-Heretic-GSQ-RCO-3.25.gguf`（GSQ-RCO-IQ3_S 系列；各层专家量化码型混合：IQ3_S / IQ3_XXS / IQ2_S / IQ2_XXS）。
++
++## 二、优化思路
++
++### 2.1 瓶颈判断
++
++Turing（sm_75）没有 BF16 / FP8 / INT4 Tensor Core，但具备**原生 INT8 Tensor Core（IMMA，`mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32`）与 `dp4a`**。原版 prefill 走的是「先把 IQ 量化权重反量化成 FP16 中间矩阵，再做 FP16 GEMM」的老路径：权重在显存和计算单元之间来回搬运，既吃带宽又吃指令发射，对 2080 Ti 这类带宽/算力都紧张的卡尤其不利。
++
++核心思路因此是：**把「IQ 在线解码」和「INT8 矩阵乘」融合进同一个 kernel**——权重只在寄存器/共享内存里现场解码一次，直接喂给 sm_75 的 IMMA；同时在 prefill 的注意力路径与 decode 的跨卡派发路径上分别削减重复计算和 CPU 同步点。
++
++### 2.2 主要改动
++
++| # | 改动 | 文件 | 思路 |
++|---|---|---|---|
++| 1 | **TC75 IMMA 专家 prefill kernel** | `ncx/ncx_iq_experts.cuh`（+425 行） | 用 sm_75 原生 INT8 Tensor Core 做专家 GEMM，融合 IQ 在线解码（IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS），每个 work item 最多 64 个 token-expert pair，权重解码一次喂两级 IMMA；覆盖 w1/w2。`NCX_IQ_TC75=0` 回退 dp4a grouped 路径 |
++| 2 | **DSA MQA prefill：split-KV + 稠密因果注意力** | `ncx/ncx_dsa_prefill.cuh`（+233 行）、`ncx/ncx_kernels.cu`、`ncx/ncx_main.cu` | split-KV（`NCX_MQA_SPLIT`，默认 2；16-slot 共享暂存）提高长上下文 SM 利用率；`kv_len ≤ NCX_MQA_DENSE_MAXKV`（默认 4096）时用 cuBLAS fp16 Tensor Core（fp32 累加）执行 `S=Q·Kᵀ → softmax+稀疏掩码 → O=P·V`，把 indexer top-k 散列成 0/1 掩码保持稀疏语义精确等价（`NCX_MQA_DENSE=1`，chunk `NCX_MQA_DENSE_CHUNK=64`）；剩余 token 走官方 `launch_mqa_prefill_whole_row` / `nc_mqa_attention` 兜底；`NCX_MQA_TC75` 控制是否允许官方 sm75 tc_w4 路径 |
++| 3 | **sm_75 主干 IQ 解码，融合 BF16→FP16 向量化** | `ncx/ncx_iq_trunk.cuh`（+399/−24 行）、`ncx/ncx_oldtc.cuh`（+72/−5 行）、`ncx/ncx_iq_codec.cuh` | 主干（trunk）投影走 sm_75 融合 IQ 在线解码 + 向量化 BF16→FP16；GDP six-input GEMV 两行/warp 宽解码；`NCX_IQ_FULL`（默认 1）完整在线解码，`NCX_GDP_EXP`（默认开）GDP 递推代数展开，`NCX_IQ_FUSE`（默认 0）为实验融合开关 |
++| 4 | **GDP prefill 递推 v2（fp16 scratch）** | `ncx/ncx_kernels.cu`（+311 行）、`ncx/ncx_kernels.hpp`、`ncx/ncx_main.cu` | `launch_gdp_rec2_prep/scan` 两段核：prep 按行做归一化/内积/decay，scan 用 16 lane/dv 行展开 Householder-3，scratch 用 fp16 使访存减半；`NCX_GDP_REC2=1`，`NCX_GDP_CHK=1` 时每层同时跑旧核并打印 `[gdp-chk] max/mean` 数值比对（仅调试） |
++| 5 | **peer_pool 设备端 early 专家直发 / peer prefill 流水线** | `ncx/ncx_main.cu`、`ncx/ncx_peer.cu`（+37 行）、`ncx/ncx_peer.hpp` | 双卡 peer 模式复用常驻专家表（`pp.early` / `d_tab_all`）：peer 块先做 phase1，shared 块后做 phase3/phase2；`NCX_PEER_EARLY=1`、`NCX_PEER_EARLY_SPLIT`（短序列也拆分常驻专家提前发射）、`NCX_PEER_DIRECT` 强制直发 mailbox。输出按同一 top-k 权重合并，数值完全一致 |
++| 6 | **BF16→FP16 向量化与 glue kernel 裁剪** | `nc_kernels.cu`（+124/−6 行） | 向量化 bf16→fp16 转换、精简中间切片 kernel |
++
++另外 `ncx/ncx_kernels.cu/.hpp` 为主机端专家码表与 TC75/dense-MQA 启动函数支撑改动；`ncx/ncx_serve.inc` 增加由 `NCX_DHOST` 控制的剖析输出（默认关闭，不影响运行）。
++
++### 2.3 为什么输出数值不变
++
++所有改动只是用 sm_75 原生指令重新组织**同一份量化权重与激活**的乘加与累加顺序，保持 FP32 累加和路由/top-k 语义；peer early 直发仅改变任务发射时机，不改变合并公式。
++
++- TC75 vs dp4a 数值对比（同一输入、同一权重，3 次 np=230 的层调用）：最大绝对差 `8.5e-6 ~ 1.9e-5`（fp32 舍入级），230/230 pairs 一致，无 NaN；
++- 聊天输出验证："水的沸点"、"9.11 vs 9.9"、753-token 长文档检索隐藏数字（48213）全部正确；
++- 旧版验证（4096×4096 SGEMM 全矩阵校验）：最大相对误差 `3.78e-6`、0 NaN，实测 0 条 Xid 报错。
++
++### 2.4 移植备注（v0.2.47 → v0.2.48）
++
++- 0.1.100 下模型的各层专家码型并不统一（实测 `up_exps` = IQ3_S×21 / IQ3_XXS×6 / IQ2_XXS×1，`down_exps` = IQ3_XXS×18 / IQ2_S×6 / IQ3_S×4）。TC75 由主机侧当前层码型（`g_iq_host_c1/c2`）选择模板 kernel，kernel 内对 `d.c1 != CODE` 的 work item 直接跳过。**所有 `launch_expert_pairs` 调用点（含 `ncx_peer.cu` 的 `PeerExperts::dispatch` / `dispatch_slice`，peer 设备线程）都必须先 `set_iq_host_codes(lc1_[slot], lc2_[slot])`**，且主机码型为 `thread_local`（引擎线程与 peer 线程互不覆盖）；否则 peer 设备会沿用上一层码型，TC75 全部被跳过、`sc.y` 残留上一次 dp4a 的输出，表现为模型答非所问。
++- v0.2.47 版的 peer YBF16 回传（`NCX_PEER_YBF16`）与 serve prof 输出未移植（仅 p2p 路径/调试用途，当前 P2P 不可用，可跳过）。
++
++## 三、补丁用法
++
++### 方式 A：直接使用本分支（推荐）
++
++```bash
++git clone --branch nemochonk-sm75-v248 https://github.com/yd19911106/Strata.git
++cd Strata/engine/src/nemochonk
++cmake -S . -B build -G Ninja \
++  -DCMAKE_BUILD_TYPE=Release \
++  -DCMAKE_CUDA_ARCHITECTURES=75
++cmake --build build --target ncx -j8
++ls -lh build/ncx
++```
++
++产物为 `build/ncx`。如果通过 Strata 的组件式引擎目录加载（本机为 `~/.local/share/strata/components/shapes/nemochonk/engine/0.1.96-linux-x86_64-cuda-cuda13/`，目录名随安装版本而定），将其复制为 `strata-nemochonk`，并同步更新同目录 `engine-component.json` 中该文件条目的 `sha256` 与 `bytes`（`local:true`，去掉 `signature`），然后重启服务：
++
++```bash
++systemctl restart strata-nemochonk-iq3s
++```
++
++### 方式 B：只打补丁，不切分支
++
++```bash
++git checkout 0ad1f3d24          # upstream v0.2.48 (engine 0.1.100)
++git am /path/to/sm75-v248.patch # 或用 GitHub 的 .patch / .diff 链接
++# 若只想应用改动、不生成提交：
++git apply --check /path/to/sm75-v248.patch
++git apply /path/to/sm75-v248.patch
++```
++
++### 方式 C：从本分支重新导出补丁
++
++```bash
++git format-patch -1 HEAD --stdout > sm75-v248.patch
++```
++
++### 硬件与环境建议（非必需前提）
++
++- **原厂状态即可运行**：68 SM、原厂 Tensor 速率下本补丁即有主要收益。
++- 建议功耗墙 **160–300 W** 按需选择；追求峰值性能可放宽功耗墙。
++- 如额外在 UEFI 做 Tensor 速率解锁与 72 SM 开核，可在补丁基础上继续叠加，但**这两项硬件解锁不是补丁的前提**。
++
++## 四、可调环境变量
++
++以下均为可选，留空即为推荐默认值，无需为使用本补丁额外配置。
++
++| 环境变量 | 默认值 | 说明 |
++|---|---|---|
++| `NCX_MQA_SPLIT` | `2` | DSA MQA prefill 的 split-KV 份数；`0` 退回旧版可移植 kernel，`2` / `4` 为并行切分 |
++| `NCX_MQA_DENSE` | `1` | DSA MQA prefill 稠密因果注意力（cuBLAS fp16 Tensor Core）；`0` 回退原 split 内核 |
++| `NCX_MQA_DENSE_MAXKV` | `4096` | 启用稠密路径的最大 kv 长度 |
++| `NCX_MQA_DENSE_CHUNK` | `64` | 稠密路径的 token 分块大小 |
++| `NCX_MQA_TC75` | `1` | 是否允许官方 sm75 `tc_w4` MQA 路径；`0` 禁用 |
++| `NCX_GDP_REC2` | `1` | GDP prefill 递推 v2（fp16 scratch）；`0` 回退原 `nc_gdp_recurrence` |
++| `NCX_GDP_EXP` | `1` | GDP 递推代数展开；`0` 关闭 |
++| `NCX_GDP_CHK` | 未设置 | 设为 `1` 时每个 GDP 层同时跑原核与新核并打印 `[gdp-chk] max/mean` 数值比对（仅调试） |
++| `NCX_IQ_TC75` | `1` | 启用 sm_75 INT8 IMMA 专家 prefill kernel；置 `0` 关闭以做对照 |
++| `NCX_IQ_TC75_DEC` | `0` | 实验项：在 decode 端尝试 TC75 路径（`1` = T=2..8，`2` = T=1..8） |
++| `NCX_IQ_FULL` | `1` | 启用完整在线 IQ 解码路径；置 `0` 退回轻量路径 |
++| `NCX_IQ_FUSE` | `0` | 实验项：额外融合开关 |
++| `NCX_PEER_EARLY` | `1` | 启用 peer_pool 设备端 early 专家直发；置 `0` 关闭 |
++| `NCX_PEER_EARLY_SPLIT` | `1` | 短序列（T≤8）也拆分常驻专家提前发射 |
++| `NCX_PEER_DIRECT` | 跟随模式 | 在 pool 模式下强制走直发 mailbox 路径 |
++| `NCX_DHOST` | 未设置 | 设置后输出每层主机侧耗时剖析（µs），用于性能诊断 |
++
++## 五、实测数据
++
++平台：2× RTX 2080 Ti 22G（sm_75，72 SM 开核 + Tensor 速率解锁，**160 W 功耗墙**，3 通道 DDR4-1600，MTP 投机解码开启），`NemoChonk-Nano-95B-A7B-Heretic-GSQ-RCO-3.25.gguf`，ctx 262144。Prefill 用 2918-token 探针（3 次取均值）。
++
++| 配置 | Prefill (tok/s) | Decode (tok/s) |
++|---|---:|---:|
++| 官方 0.1.100（无补丁） | 987 | ≈102 |
++| **本分支 v0.2.48 补丁（默认开关）** | **2011**（2023 / 2001 / 2008） | **≈128**（400-token 请求 3.13 s，MTP `used=279 accepted=102`） |
++| 本分支补丁但 `NCX_IQ_TC75=0`（对照） | 938 | — |
++| 旧 v0.2.47 补丁版（engine 0.1.99） | 1975 | ≈108–142 |
++
++收益拆解：prefill 相对官方 0.1.100 约 **2.04×**，其中 TC75（sm_75 INT8 IMMA 融合 IQ 解码）是大头（关掉后 2011 → 938）；其余来自 dense MQA prefill、split-KV、GDP rec2 与 peer early 流水线。旧 v0.2.47 的更高绝对数字（build38–40、300 W、200 W 档）来自不同功耗墙与当时硬件设置，不可直接与本表对比。
++
++## 六、适用边界与许可
++
++- 针对 **Turing sm_75 + GSQ-RCO-IQ3_S + 双卡 peer 路径** 调优；其他 GPU 架构或量化格式可编译但增益未验证。
++- 基于上游 `0ad1f3d24`（v0.2.48 / engine 0.1.100）。上游 `main` 若已演进，请按补丁方式适配并重新测试。
++- 许可为 MIT，分发时请保留 `LICENSE` 及 `notices/`、`terminal/engine/licenses/` 中的版权与第三方许可声明。
++
++---
++
++# English: RTX 2080 Ti / 20-series (Turing, sm_75) NemoChonk speed optimization (v0.2.48 / engine 0.1.100 port)
++
++## 1. What this patch does
++
++Speed optimizations for Strata's native `nemochonk` engine running **GSQ-RCO-IQ3_S** GGUF models on **NVIDIA RTX 2080 Ti and GeForce 20-series (Turing, sm_75)** GPUs.
++
++- Base: upstream `v0.2.48` (commit `0ad1f3d24`, engine 0.1.100). This branch sits directly on that commit; no rebase conflicts.
++- Scope: **12 files under `engine/src/nemochonk/`, +1734 / −63 lines** (plus this document). No third-party tensor library, no model format change; all reductions stay fp32 and changes are kernel-level numerically verified.
++- Branch: `nemochonk-sm75-v248` (`yd19911106/Strata`).
++- Validated with `NemoChonk-Nano-95B-A7B-Heretic-GSQ-RCO-3.25.gguf` (GSQ-RCO-IQ3_S family; per-layer expert codecs are mixed: IQ3_S / IQ3_XXS / IQ2_S / IQ2_XXS).
++
++## 2. Design and rationale
++
++### 2.1 Bottleneck
++
++Turing (sm_75) has no BF16/FP8/INT4 Tensor Cores, but it does have **native INT8 Tensor Cores (IMMA, `mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32`) and `dp4a`**. The stock prefill path dequantizes packed IQ weights into an FP16 intermediate matrix and then runs an FP16 GEMM, shuttling weights between VRAM and compute repeatedly — expensive in both bandwidth and issue slots.
++
++The central idea is to **fuse on-the-fly IQ decoding with INT8 matrix multiply in a single kernel**: each weight is decoded once in registers/shared memory and fed straight into sm_75 IMMA. Additional changes remove redundant work in the attention path and CPU synchronization points in the dual-GPU dispatch path.
++
++### 2.2 Main changes
++
++| # | Change | Files | Idea |
++|---|---|---|---|
++| 1 | **TC75 IMMA expert prefill kernel** | `ncx/ncx_iq_experts.cuh` (+425 lines) | Native sm_75 INT8 Tensor Core expert GEMM with on-the-fly IQ codec decoding (IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS); up to 64 token-expert pairs per work item, each weight decoded once and fed to two IMMA steps; covers both w1 and w2. `NCX_IQ_TC75=0` falls back to the dp4a grouped path |
++| 2 | **DSA MQA prefill: split-KV + dense causal attention** | `ncx/ncx_dsa_prefill.cuh` (+233 lines), `ncx/ncx_kernels.cu`, `ncx/ncx_main.cu` | Split-KV parallelism (`NCX_MQA_SPLIT`, default 2; 16-slot shared staging) for higher SM utilization on long context; for `kv_len <= NCX_MQA_DENSE_MAXKV` (default 4096) runs `S=Q·Kᵀ -> softmax + sparse mask -> O=P·V` on cuBLAS fp16 Tensor Cores (fp32 accumulate), scattering indexer top-k ids into a 0/1 mask so sparse semantics stay exact (`NCX_MQA_DENSE=1`, chunk `NCX_MQA_DENSE_CHUNK=64`); remaining tokens fall back to upstream `launch_mqa_prefill_whole_row` / `nc_mqa_attention`; `NCX_MQA_TC75` gates the upstream sm75 `tc_w4` path |
++| 3 | **sm_75 trunk IQ decoding + vectorized BF16→FP16** | `ncx/ncx_iq_trunk.cuh` (+399/−24), `ncx/ncx_oldtc.cuh` (+72/−5), `ncx/ncx_iq_codec.cuh` | Trunk projections use sm_75 fused on-the-fly IQ decoding with vectorized BF16→FP16; GDP six-input GEMV two rows per warp with wide decode; `NCX_IQ_FULL` (default 1) full online decode, `NCX_GDP_EXP` (default on) GDP recurrence algebra, `NCX_IQ_FUSE` (default 0) experimental fusion toggle |
++| 4 | **GDP prefill recurrence v2 (fp16 scratch)** | `ncx/ncx_kernels.cu` (+311 lines), `ncx/ncx_kernels.hpp`, `ncx/ncx_main.cu` | Two kernels `launch_gdp_rec2_prep/scan`: prep normalizes rows and precomputes inner products/decay; scan uses 16 lanes per dv row with unrolled Householder-3; fp16 scratch halves scan traffic; `NCX_GDP_REC2=1`, `NCX_GDP_CHK=1` runs the old kernel alongside and prints `[gdp-chk] max/mean` (debug only) |
++| 5 | **Device-side early expert dispatch for peer_pool / peer prefill pipeline** | `ncx/ncx_main.cu`, `ncx/ncx_peer.cu` (+37), `ncx/ncx_peer.hpp` | Reuses the resident-expert table (`pp.early` / `d_tab_all`): peer blocks run phase1 first, shared blocks run phase3/phase2 afterwards; `NCX_PEER_EARLY=1`, `NCX_PEER_EARLY_SPLIT` (also split resident experts for short sequences), `NCX_PEER_DIRECT` forces the direct mailbox path. Output still merges with the same top-k weights |
++| 6 | **Vectorized BF16→FP16 and glue-kernel trimming** | `nc_kernels.cu` (+124/−6) | Vectorized bf16→fp16 conversion and trimmed intermediate-slice kernels |
++
++Supporting edits live in `ncx/ncx_kernels.cu/.hpp` (host expert codec table, TC75 / dense-MQA launchers) and optional `NCX_DHOST`-gated profiling in `ncx/ncx_serve.inc` (off by default).
++
++### 2.3 Numerical equivalence
++
++Every kernel reorganizes the multiply-accumulate of the **same quantized weights and activations** with sm_75 native instructions, preserving FP32 accumulation and routing/top-k semantics. Early peer dispatch changes only launch timing, not the merge formula.
++
++- TC75 vs dp4a on identical inputs (3 layer calls with np=230): max abs diff `8.5e-6 .. 1.9e-5` (fp32 rounding), 230/230 pairs match, no NaN;
++- Chat checks ("boiling point of water", "9.11 vs 9.9", a 753-token document lookup for the hidden number 48213) all correct;
++- Earlier check (full 4096×4096 SGEMM): max relative error `3.78e-6`, 0 NaN, 0 Xid errors in testing.
++
++### 2.4 Porting notes (v0.2.47 → v0.2.48)
++
++- Under 0.1.100 the model's expert codecs are not uniform across layers (measured `up_exps` = IQ3_S×21 / IQ3_XXS×6 / IQ2_XXS×1, `down_exps` = IQ3_XXS×18 / IQ2_S×6 / IQ3_S×4). TC75 picks its templated kernel from the host-side current-layer codec (`g_iq_host_c1/c2`) and skips work items whose `d.c1 != CODE`. **Every `launch_expert_pairs` call site — including `PeerExperts::dispatch` / `dispatch_slice` in `ncx_peer.cu`, which launch on the peer device thread — must call `set_iq_host_codes(lc1_[slot], lc2_[slot])` first**, and the host codec pair is `thread_local` so the engine thread and the peer thread cannot clobber each other. Otherwise the peer launch runs with the previous layer's codec, TC75 skips everything, `sc.y` keeps the stale dp4a output and the model answers nonsense.
++- `NCX_PEER_YBF16` (peer bf16 writeback) and serve profiling output from the v0.2.47 patch are not ported (p2p-only / debug only; P2P is currently disabled on this rig).
++
++## 3. How to use the patch
++
++### Option A: Use this branch directly (recommended)
++
++```bash
++git clone --branch nemochonk-sm75-v248 https://github.com/yd19911106/Strata.git
++cd Strata/engine/src/nemochonk
++cmake -S . -B build -G Ninja \
++  -DCMAKE_BUILD_TYPE=Release \
++  -DCMAKE_CUDA_ARCHITECTURES=75
++cmake --build build --target ncx -j8
++```
++
++The binary is `build/ncx`. If Strata loads the engine via its component directory (on the test machine: `~/.local/share/strata/components/shapes/nemochonk/engine/0.1.96-linux-x86_64-cuda-cuda13/`, the directory name depends on your install), copy it as `strata-nemochonk`, update `sha256` and `bytes` for that entry in `engine-component.json` (`local:true`, drop `signature`), and restart the service:
++
++```bash
++systemctl restart strata-nemochonk-iq3s
++```
++
++### Option B: Apply only the patch
++
++```bash
++git checkout 0ad1f3d24          # upstream v0.2.48 (engine 0.1.100)
++git am /path/to/sm75-v248.patch # or use the GitHub .patch / .diff link
++# or apply without committing:
++git apply --check /path/to/sm75-v248.patch
++git apply /path/to/sm75-v248.patch
++```
++
++### Option C: Regenerate the patch from this branch
++
++```bash
++git format-patch -1 HEAD --stdout > sm75-v248.patch
++```
++
++### Hardware notes (optional, not prerequisites)
++
++- Runs on stock hardware (68 SM, stock Tensor clocks) and still gets the main gain.
++- Pick a 160–300 W power limit as you like; raise it for peak throughput.
++- Optional UEFI Tensor-rate unlock and 72 SM unlock add further gains on top; neither is required by the patch.
++
++## 4. Tunable environment variables
++
++All optional; leaving them unset uses the recommended defaults.
++
++| Variable | Default | Purpose |
++|---|---|---|
++| `NCX_MQA_SPLIT` | `2` | DSA MQA split-KV count; `0` = legacy portable kernel, `2` / `4` = split factors |
++| `NCX_MQA_DENSE` | `1` | Dense causal DSA MQA prefill on cuBLAS fp16 Tensor Cores; `0` falls back to the split kernel |
++| `NCX_MQA_DENSE_MAXKV` | `4096` | Max kv length using the dense path |
++| `NCX_MQA_DENSE_CHUNK` | `64` | Token chunk size for the dense path |
++| `NCX_MQA_TC75` | `1` | Whether the upstream sm75 `tc_w4` MQA path is allowed; `0` disables it |
++| `NCX_GDP_REC2` | `1` | GDP prefill recurrence v2 (fp16 scratch); `0` falls back to the original `nc_gdp_recurrence` |
++| `NCX_GDP_EXP` | `1` | GDP recurrence algebraic unrolling; `0` disables |
++| `NCX_GDP_CHK` | unset | When `1`, runs old and new GDP kernels per layer and prints `[gdp-chk] max/mean` (debug only) |
++| `NCX_IQ_TC75` | `1` | Enable sm_75 INT8 IMMA expert prefill kernel; `0` disables for A/B testing |
++| `NCX_IQ_TC75_DEC` | `0` | Experimental: TC75 on the decode side (`1` = T=2..8, `2` = T=1..8) |
++| `NCX_IQ_FULL` | `1` | Full on-the-fly IQ decode path; `0` = lightweight path |
++| `NCX_IQ_FUSE` | `0` | Experimental extra fusion toggle |
++| `NCX_PEER_EARLY` | `1` | Device-side early expert dispatch in peer_pool; `0` disables |
++| `NCX_PEER_EARLY_SPLIT` | `1` | Also split resident experts for short sequences (T<=8) |
++| `NCX_PEER_DIRECT` | mode default | Force direct mailbox path in pool mode |
++| `NCX_DHOST` | unset | Print per-layer host-side timing breakdown (us) for profiling |
++
++## 5. Measured results
++
++Platform: 2× RTX 2080 Ti 22G (sm_75, 72 SM + Tensor-rate unlock, **160 W power limit**, 3-channel DDR4-1600, MTP speculative decoding on), `NemoChonk-Nano-95B-A7B-Heretic-GSQ-RCO-3.25.gguf`, ctx 262144. Prefill = 2918-token probe, mean of 3 runs.
++
++| Configuration | Prefill (tok/s) | Decode (tok/s) |
++|---|---:|---:|
++| Stock 0.1.100 (no patch) | 987 | ≈102 |
++| **This branch, v0.2.48 patch (defaults)** | **2011** (2023 / 2001 / 2008) | **≈128** (400-token request in 3.13 s, MTP `used=279 accepted=102`) |
++| This branch with `NCX_IQ_TC75=0` (A/B) | 938 | — |
++| Old v0.2.47 patch build (engine 0.1.99) | 1975 | ≈108–142 |
++
++Breakdown: prefill is **≈2.04×** stock 0.1.100, and TC75 (sm_75 INT8 IMMA fused IQ decoding) is the bulk of it (turning it off drops 2011 → 938); the rest comes from dense MQA prefill, split-KV, GDP rec2 and the peer early pipeline. Higher absolute numbers from the old v0.2.47 builds (build38–40 at 300 W / 200 W) were measured at different power limits and are not directly comparable.
++
++## 6. Scope and license
++
++- Tuned for **Turing sm_75 + GSQ-RCO-IQ3_S + dual-GPU peer path**; other architectures or quant formats compile but are unverified.
++- Based on upstream `0ad1f3d24` (v0.2.48 / engine 0.1.100). If upstream `main` has moved on, adapt the patch and re-test.
++- MIT licensed; keep `LICENSE` and the copyright/third-party notices in `notices/` and `terminal/engine/licenses/` when redistributing.
+diff --git a/engine/src/nemochonk/nc_kernels.cu b/engine/src/nemochonk/nc_kernels.cu
+index 0547e3e56..b351b56a7 100644
+--- a/engine/src/nemochonk/nc_kernels.cu
++++ b/engine/src/nemochonk/nc_kernels.cu
+@@ -1935,11 +1935,118 @@ __global__ void k_gdp_recurrence_warp128x8(
+     head_state4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
+ }
+ 
+-// Cleanroom 8-token blocked Gram-coupled GDP recurrence (#11642):
+-// Exact algebraic identity for B=8 tokens (M=24 Householder-3 steps), sharing normalized k_hat, q_hat,
+-// and the 24x24 / 8x24 Gram matrices in shared memory across all 8 dv rows in the block, eliminating
+-// 100% of inner-loop warp reductions and serial state dependencies within each 8-token block.
+-// Grid: dim3(n_heads, dv / 8), Block: 128 threads (4 warps x 2 dv rows = 8 dv rows/block, 32 lanes x 4 dk = 128).
++__global__ void k_gdp_recurrence_warp128x8_exp(
++    const __nv_bfloat16* __restrict__ q,
++    const __nv_bfloat16* __restrict__ k,
++    const __nv_bfloat16* __restrict__ v,
++    const __nv_bfloat16* __restrict__ decay_raw,
++    const __nv_bfloat16* __restrict__ beta_raw,
++    const float* __restrict__ A_log,
++    const float* __restrict__ dt_bias,
++    float* __restrict__ ssm_state,
++    __nv_bfloat16* __restrict__ out,
++    int T, int H, int dv, float decay_lower_bound,
++    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer) {
++
++    const int h    = blockIdx.x;
++    const int wid  = threadIdx.x >> 5;
++    ncpdl::trigger();
++    ncpdl::wait();
++    const int lane = threadIdx.x & 31;
++    const int dv0  = blockIdx.y * 8 + wid * 2;
++
++    float4* head_state4 = reinterpret_cast<float4*>(ssm_state + (int64_t)h * dv * 128);
++    float4 s0 = head_state4[(int64_t)dv0 * 32 + lane];
++    float4 s1 = head_state4[(int64_t)(dv0 + 1) * 32 + lane];
++
++    const float neg_exp_a = neg_exp_a_prebaked ? A_log[h] : -expf(A_log[h]);
++    const float bias_h    = dt_bias[h];
++    const float q_scale   = rsqrtf(128.0f);
++
++    for (int t = 0; t < T; ++t) {
++        const float d_in = nc_bf16_to_f32_dev(decay_raw[(int64_t)t * H + h]) + bias_h;
++        const float decay_f = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
++        const int64_t row_base = (int64_t)t * H + h;
++        const int64_t kh_base  = hh_outer ? ((int64_t)t * 3 * H + h) : (row_base * 3);
++        const int64_t kh_step  = hh_outer ? (int64_t)H : 1;
++
++        uint2  kb[3];
++        float2 vf[3];
++        float  beta_f[3];
++        #pragma unroll
++        for (int i = 0; i < 3; ++i) {
++            const int64_t kh_idx = kh_base + (int64_t)i * kh_step;
++            kb[i] = reinterpret_cast<const uint2*>(k + kh_idx * 128)[lane];
++            vf[i] = nc_bf162_to_f32x2_dev(*reinterpret_cast<const uint32_t*>(v + kh_idx * dv + dv0));
++            beta_f[i] = d_sigmoid(nc_bf16_to_f32_dev(beta_raw[kh_idx]));
++        }
++        float ksq[3];
++        #pragma unroll
++        for (int i = 0; i < 3; ++i) {
++            const float2 a = nc_bf162_to_f32x2_dev(kb[i].x);
++            const float2 b = nc_bf162_to_f32x2_dev(kb[i].y);
++            ksq[i] = warp_reduce_sum(a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y);
++        }
++        float4 kh[3];
++        #pragma unroll
++        for (int i = 0; i < 3; ++i) {
++            const float kinv = rsqrtf(ksq[i] + 1e-6f);
++            const float2 a = nc_bf162_to_f32x2_dev(kb[i].x);
++            const float2 b = nc_bf162_to_f32x2_dev(kb[i].y);
++            kh[i] = make_float4(a.x * kinv, a.y * kinv, b.x * kinv, b.y * kinv);
++        }
++        const float c01 = warp_reduce_sum(kh[0].x * kh[1].x + kh[0].y * kh[1].y + kh[0].z * kh[1].z + kh[0].w * kh[1].w);
++        const float c02 = warp_reduce_sum(kh[0].x * kh[2].x + kh[0].y * kh[2].y + kh[0].z * kh[2].z + kh[0].w * kh[2].w);
++        const float c12 = warp_reduce_sum(kh[1].x * kh[2].x + kh[1].y * kh[2].y + kh[1].z * kh[2].z + kh[1].w * kh[2].w);
++
++        s0.x *= decay_f; s0.y *= decay_f; s0.z *= decay_f; s0.w *= decay_f;
++        s1.x *= decay_f; s1.y *= decay_f; s1.z *= decay_f; s1.w *= decay_f;
++
++        float a0[3], a1[3];
++        #pragma unroll
++        for (int i = 0; i < 3; ++i) {
++            a0[i] = warp_reduce_sum(s0.x * kh[i].x + s0.y * kh[i].y + s0.z * kh[i].z + s0.w * kh[i].w);
++            a1[i] = warp_reduce_sum(s1.x * kh[i].x + s1.y * kh[i].y + s1.z * kh[i].z + s1.w * kh[i].w);
++        }
++        const float u00 = (vf[0].x - a0[0]) * beta_f[0];
++        const float u10 = (vf[0].y - a1[0]) * beta_f[0];
++        const float u01 = (vf[1].x - a0[1] - u00 * c01) * beta_f[1];
++        const float u11 = (vf[1].y - a1[1] - u10 * c01) * beta_f[1];
++        const float u02 = (vf[2].x - a0[2] - u00 * c02 - u01 * c12) * beta_f[2];
++        const float u12 = (vf[2].y - a1[2] - u10 * c02 - u11 * c12) * beta_f[2];
++
++        s0.x += u00 * kh[0].x + u01 * kh[1].x + u02 * kh[2].x;
++        s0.y += u00 * kh[0].y + u01 * kh[1].y + u02 * kh[2].y;
++        s0.z += u00 * kh[0].z + u01 * kh[1].z + u02 * kh[2].z;
++        s0.w += u00 * kh[0].w + u01 * kh[1].w + u02 * kh[2].w;
++        s1.x += u10 * kh[0].x + u11 * kh[1].x + u12 * kh[2].x;
++        s1.y += u10 * kh[0].y + u11 * kh[1].y + u12 * kh[2].y;
++        s1.z += u10 * kh[0].z + u11 * kh[1].z + u12 * kh[2].z;
++        s1.w += u10 * kh[0].w + u11 * kh[1].w + u12 * kh[2].w;
++
++        const uint2 qb = reinterpret_cast<const uint2*>(q + row_base * 128)[lane];
++        const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
++        const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
++        const float qsq = warp_reduce_sum(q01.x * q01.x + q01.y * q01.y + q23.x * q23.x + q23.y * q23.y);
++        const float qinv = rsqrtf(qsq + 1e-6f) * q_scale;
++        const float qx = q01.x * qinv, qy = q01.y * qinv, qz = q23.x * qinv, qw = q23.y * qinv;
++
++        const float o0 = warp_reduce_sum(s0.x * qx + s0.y * qy + s0.z * qz + s0.w * qw);
++        const float o1 = warp_reduce_sum(s1.x * qx + s1.y * qy + s1.z * qz + s1.w * qw);
++        if (lane == 0) {
++            *reinterpret_cast<uint32_t*>(out + row_base * dv + dv0) = nc_f32x2_to_bf162_bits(o0, o1);
++        }
++        if (ssm_hist != nullptr) {
++            float4* hist4 = reinterpret_cast<float4*>(ssm_hist + (row_base * dv) * 128);
++            hist4[(int64_t)dv0 * 32 + lane] = s0;
++            hist4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
++        }
++    }
++
++    head_state4[(int64_t)dv0 * 32 + lane] = s0;
++    head_state4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
++}
++
+ __global__ void __launch_bounds__(128, 2) k_gdp_recurrence_block(
+     const __nv_bfloat16* __restrict__ q,          // [T, H, 128]
+     const __nv_bfloat16* __restrict__ k,          // [T, H, 3, 128] or [T, 3, H, 128]
+@@ -2127,6 +2234,7 @@ __global__ void __launch_bounds__(128, 2) k_gdp_recurrence_block(
+     head_state4[(int64_t)(dv0 + 1) * 32 + lane] = s1;
+ }
+ 
++
+ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                        const float* A_log, const float* dt_bias,
+@@ -2138,7 +2246,10 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
+         ((((uintptr_t)ssm_state | (ssm_hist ? (uintptr_t)ssm_hist : 0u)) & 15u) == 0u) &&
+         ((((uintptr_t)q | (uintptr_t)k) & 7u) == 0u) &&
+         ((((uintptr_t)v | (uintptr_t)out) & 3u) == 0u);
+-    static const bool block_on = !std::getenv("NC_GDP_BLOCK") || std::atoi(std::getenv("NC_GDP_BLOCK")) != 0;
++    static const bool block_on = []() {
++        if (const char* e = std::getenv("NC_GDP_BLOCK")) return std::atoi(e) != 0;
++        return current_device_sm() >= 80;  // sm_75: the blocked Gram kernel is ~2x slower than the warp recurrence
++    }();
+     if (block_on && T >= 8 && ssm_hist == nullptr && dk == 128 && (dv & 7) == 0 && n_hh == 3 && aligned) {
+         k_gdp_recurrence_block<<<grid, 128, 0, stream>>>(
+             q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv,
+@@ -2146,6 +2257,13 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
+         return;
+     }
+     if (dk == 128 && (dv & 7) == 0 && aligned) {
++        static const bool gdp_exp = !std::getenv("NCX_GDP_EXP") || std::atoi(std::getenv("NCX_GDP_EXP")) != 0;
++        if (gdp_exp && n_hh == 3) {
++            ncpdl::launch(k_gdp_recurrence_warp128x8_exp, grid, dim3(128), 0, stream,
++                q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv,
++                decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);
++            return;
++        }
+         ncpdl::launch(k_gdp_recurrence_warp128x8, grid, dim3(128), 0, stream,
+             q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, dv, n_hh,
+             decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);
+diff --git a/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh b/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
+index 54759c3a0..5727f2040 100644
+--- a/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
++++ b/engine/src/nemochonk/ncx/ncx_dsa_prefill.cuh
+@@ -3079,12 +3079,133 @@ static bool launch_topk_det_fast_mb_impl(const float* scores, int stride, int32_
+ #endif
+ }
+ 
++
++// Split-KV + 16-slot shared staging variant for sm_75 (NCX_MQA_SPLIT: 0 = legacy portable kernel, 2 or 4 splits).
++// Each split walks a contiguous slice of the sparse topk list in ascending order with the same online-softmax
++// recurrence as k_mqa_prefill_whole_row_portable; a tiny merge kernel combines the per-split partials.
++__global__ void __launch_bounds__(512, 2) k_mqa_prefill_split_partial(
++    const __nv_bfloat16* __restrict__ q,
++    const __nv_bfloat16* __restrict__ k_cache,
++    const __nv_bfloat16* __restrict__ v_cache,
++    const int32_t* __restrict__ sparse_idx,
++    int topk, float* __restrict__ pa, float2* __restrict__ pml,
++    int pos_start, int n_heads, int T, int S) {
++    const int t = blockIdx.x;
++    const int part = blockIdx.y;
++    const int tid = threadIdx.x;
++    const int wid = tid >> 5;
++    const int lane = tid & 31;
++    const int kv_len = sparse_idx ? topk : (pos_start + t + 1);
++    const int lo = (int)((long long)kv_len * part / S);
++    const int hi = (int)((long long)kv_len * (part + 1) / S);
++    const int32_t* sp_row = sparse_idx ? (sparse_idx + (size_t)t * topk) : nullptr;
++
++    __shared__ __align__(16) uint4 s_k[16][32];
++    __shared__ __align__(16) uint4 s_v[16][32];
++    __shared__ int s_pos[16];
++
++    const uint4 qb = *reinterpret_cast<const uint4*>(q + (size_t)(t * n_heads + wid) * 256 + lane * 8);
++    const __nv_bfloat16* qp = reinterpret_cast<const __nv_bfloat16*>(&qb);
++    float qv[8];
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) qv[i] = __bfloat162float(qp[i]) * 0.0625f;
++
++    float m_max = -3.402823466e+38f;
++    float l_sum = 0.0f;
++    float a[8] = {};
++
++    for (int base = lo; base < hi; base += 16) {
++        const int cnt = min(16, hi - base);
++        if (tid < 16) {
++            int p = -1;
++            if (tid < cnt) p = sp_row ? sp_row[base + tid] : (base + tid);
++            s_pos[tid] = p;
++        }
++        if (tid < cnt * 32) {
++            const int row = tid >> 5, d8 = tid & 31;
++            const int p = sp_row ? sp_row[base + row] : (base + row);
++            if (p >= 0) s_k[row][d8] = *reinterpret_cast<const uint4*>(k_cache + (size_t)p * 256 + d8 * 8);
++        }
++        for (int idx = tid; idx < cnt * 32; idx += 512) {
++            const int row = idx >> 5, d8 = idx & 31;
++            const int p = sp_row ? sp_row[base + row] : (base + row);
++            if (p >= 0) s_v[row][d8] = *reinterpret_cast<const uint4*>(v_cache + (size_t)p * 256 + d8 * 8);
++        }
++        __syncthreads();
++
++        #pragma unroll 2
++        for (int tk = 0; tk < cnt; ++tk) {
++            const int p = s_pos[tk];
++            if (p < 0) continue;
++            const uint4 kb = s_k[tk][lane];
++            const __nv_bfloat16* kp = reinterpret_cast<const __nv_bfloat16*>(&kb);
++            float dot = 0.0f;
++            #pragma unroll
++            for (int i = 0; i < 8; ++i) dot = fmaf(qv[i], __bfloat162float(kp[i]), dot);
++            #pragma unroll
++            for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
++
++            const float nm = fmaxf(m_max, dot);
++            const float alpha = (m_max <= -3.0e38f) ? 0.0f : expf(m_max - nm);
++            const float pr = expf(dot - nm);
++
++            const uint4 vb = s_v[tk][lane];
++            const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&vb);
++            #pragma unroll
++            for (int i = 0; i < 8; ++i) a[i] = fmaf(a[i], alpha, pr * __bfloat162float(vp[i]));
++            l_sum = fmaf(l_sum, alpha, pr);
++            m_max = nm;
++        }
++        __syncthreads();
++    }
++
++    const size_t pidx = (size_t)(part * T + t) * n_heads + wid;
++    float* my_a = pa + ((size_t)(part * T + t) * n_heads + wid) * 256 + lane * 8;
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) my_a[i] = a[i];
++    if (lane == 0) pml[pidx] = make_float2(m_max, l_sum);
++}
++
++__global__ void k_mqa_prefill_split_merge(
++    const float* __restrict__ pa, const float2* __restrict__ pml,
++    __nv_bfloat16* __restrict__ out, int T, int n_heads, int S) {
++    const int th = blockIdx.x;
++    const int t = th / n_heads;
++    const int h = th - t * n_heads;
++    const int tid = threadIdx.x;
++    __shared__ float sc[8];
++    __shared__ float s_m[8], s_l[8];
++    if (tid < S) {
++        const float2 ml = pml[(size_t)(tid * T + t) * n_heads + h];
++        s_m[tid] = ml.x;
++        s_l[tid] = ml.y;
++    }
++    __syncthreads();
++    if (tid == 0) {
++        float M = -3.402823466e+38f;
++        for (int i = 0; i < S; ++i) if (s_m[i] > M) M = s_m[i];
++        float ltot = 0.0f;
++        for (int i = 0; i < S; ++i) {
++            const float a = (s_m[i] <= -3.0e38f) ? 0.0f : expf(s_m[i] - M);
++            sc[i] = a;
++            ltot += s_l[i] * a;
++        }
++        const float inv = (ltot > 0.0f) ? (1.0f / ltot) : 0.0f;
++        for (int i = 0; i < S; ++i) sc[i] *= inv;
++    }
++    __syncthreads();
++    float acc = 0.0f;
++    for (int i = 0; i < S; ++i) acc += pa[(size_t)((i * T + t) * n_heads + h) * 256 + tid] * sc[i];
++    out[(size_t)th * 256 + tid] = __float2bfloat16_rn(acc);
++}
++
+ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
+                                               const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                                               int pos_start, int T, int n_heads, int sm_ver, int kv_fmt, cudaStream_t st) {
+     if (T <= 8 || n_heads != 16) return false;
+ #if !defined(STRATA_USE_HIP)
+-    if (sm_ver >= 75) {
++    static const bool tc75_ok = !std::getenv("NCX_MQA_TC75") || std::atoi(std::getenv("NCX_MQA_TC75")) != 0;
++    if (sm_ver >= 75 && (sm_ver != 75 || tc75_ok)) {
+         static bool s_carve = false;
+         if (!s_carve && sm_ver == 75) {
+             s_carve = true;
+@@ -3145,9 +3266,120 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const void
+     }
+ #endif
+     if (kv_fmt != 0) return false;
++    static int mqa_split = -1;
++    if (mqa_split < 0) {
++        mqa_split = 2;
++        if (std::getenv("NCX_MQA_SPLIT")) mqa_split = std::atoi(std::getenv("NCX_MQA_SPLIT"));
++        if (mqa_split > 8) mqa_split = 8;
++    }
++    if (mqa_split > 1 && topk >= 512) {
++        static float* s_pa = nullptr;
++        static float2* s_pml = nullptr;
++        static size_t s_cap = 0;
++        const size_t need_a = (size_t)mqa_split * T * n_heads * 256;
++        const size_t need_ml = (size_t)mqa_split * T * n_heads;
++        if (need_a > s_cap || !s_pa) {
++            if (s_pa) { cudaFree(s_pa); s_pa = nullptr; }
++            if (s_pml) { cudaFree(s_pml); s_pml = nullptr; }
++            s_cap = 0;
++            if (cudaMalloc(&s_pa, need_a * sizeof(float)) != cudaSuccess) return false;
++            if (cudaMalloc(&s_pml, need_ml * sizeof(float2)) != cudaSuccess) { cudaFree(s_pa); s_pa = nullptr; return false; }
++            s_cap = need_a;
++        }
++        dim3 g(T, mqa_split);
++        k_mqa_prefill_split_partial<<<g, 512, 0, st>>>(q, (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache, sparse_idx, topk, s_pa, s_pml, pos_start, n_heads, T, mqa_split);
++        k_mqa_prefill_split_merge<<<T * n_heads, 256, 0, st>>>(s_pa, s_pml, out, T, n_heads, mqa_split);
++        return true;
++    }
+     k_mqa_prefill_whole_row_portable<<<T, 512, 0, st>>>(q, (const __nv_bfloat16*)k_cache, (const __nv_bfloat16*)v_cache, sparse_idx, topk, out, pos_start, n_heads);
+     return true;
+ }
+ 
++
++// ---------------------------------------------------------------------------
++// build38: dense causal MQA prefill fast path (used with cuBLAS fp16 GEMMs).
++// Softmax rows: one block per (token, head) row, 256 threads, kv <= 4096 (<=16 elems/thread).
++__global__ void k_mqa_dense_kv_conv(const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
++                                    __half* __restrict__ kh, __half* __restrict__ vh, int n) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < n) {
++        kh[i] = __float2half_rn(__bfloat162float(k[i]));
++        vh[i] = __float2half_rn(__bfloat162float(v[i]));
++    }
++}
++
++__global__ void k_mqa_dense_q_half(const __nv_bfloat16* __restrict__ q, __half* __restrict__ qh, int n) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < n) qh[i] = __float2half_rn(__bfloat162float(q[i]) * 0.0625f);
++}
++
++__global__ void k_mqa_dense_mask_scatter(const int32_t* __restrict__ sparse, int t0, int nc, int topk, int kv,
++                                         uint8_t* __restrict__ mask) {
++    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
++    if (idx >= nc * topk) return;
++    const int tl = idx / topk;
++    const int j = idx - tl * topk;
++    const int p = sparse[(size_t)(t0 + tl) * topk + j];
++    if (p >= 0 && p < kv) mask[(size_t)tl * kv + p] = 1;
++}
++
++__global__ void __launch_bounds__(256, 4) k_mqa_dense_softmax(const float* __restrict__ S, int kv,
++                                                              const uint8_t* __restrict__ mask, int t0, int pos_start,
++                                                              int n_heads, __half* __restrict__ P) {
++    const int m = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int tl = m / n_heads;
++    const int t = t0 + tl;
++    const int valid = min(kv, pos_start + t + 1);
++    const uint8_t* mk = mask ? (mask + (size_t)tl * kv) : nullptr;
++    const float* srow = S + (size_t)m * kv;
++    __shared__ float sred[8];
++    float vals[16];
++    float mx = -3.402823466e+38f;
++    #pragma unroll
++    for (int k = 0; k < 16; ++k) {
++        const int j = tid + k * 256;
++        float s = -3.402823466e+38f;
++        if (j < kv) {
++            if (j < valid && (!mk || mk[j])) s = srow[j];
++        }
++        vals[k] = s;
++        mx = fmaxf(mx, s);
++    }
++    #pragma unroll
++    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
++    if ((tid & 31) == 0) sred[tid >> 5] = mx;
++    __syncthreads();
++    mx = sred[0];
++    for (int w = 1; w < 8; ++w) mx = fmaxf(mx, sred[w]);
++    float sum = 0.0f;
++    #pragma unroll
++    for (int k = 0; k < 16; ++k) {
++        const float s = vals[k];
++        const float e = (s > -3.0e38f) ? expf(s - mx) : 0.0f;
++        vals[k] = e;
++        sum += e;
++    }
++    #pragma unroll
++    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
++    __syncthreads();
++    if ((tid & 31) == 0) sred[tid >> 5] = sum;
++    __syncthreads();
++    sum = sred[0];
++    for (int w = 1; w < 8; ++w) sum += sred[w];
++    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
++    __half* prow = P + (size_t)m * kv;
++    #pragma unroll
++    for (int k = 0; k < 16; ++k) {
++        const int j = tid + k * 256;
++        if (j < kv) prow[j] = (vals[k] > 0.0f) ? __float2half_rn(vals[k] * inv) : __float2half_rn(0.0f);
++    }
++}
++
++__global__ void k_mqa_dense_out_bf16(const float* __restrict__ o, __nv_bfloat16* __restrict__ out, int n) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < n) out[i] = __float2bfloat16_rn(o[i]);
++}
++
+ }  // namespace dsapp
+ }  // namespace ncx
+diff --git a/engine/src/nemochonk/ncx/ncx_iq_codec.cuh b/engine/src/nemochonk/ncx/ncx_iq_codec.cuh
+index 08d05be82..c35947848 100644
+--- a/engine/src/nemochonk/ncx/ncx_iq_codec.cuh
++++ b/engine/src/nemochonk/ncx/ncx_iq_codec.cuh
+@@ -466,20 +466,22 @@ __device__ __forceinline__ void iq_decode_lane(const uint8_t* __restrict__ sb, i
+         const uint32_t aux = iq_rd32(sb + 66 + ib * 4);
+         out.s0 = d * (0.5f + static_cast<float>(aux >> 28)) * 0.5f;
+         const uint8_t sgn = iq_sign_byte((aux >> (7 * sub)) & 127u);
+-        const uint32_t g0 = __ldg(&iqtab::iq3xxs_grid[sb[2 + lane * 2 + 0]]);
+-        const uint32_t g1 = __ldg(&iqtab::iq3xxs_grid[sb[2 + lane * 2 + 1]]);
++        const uint32_t qw = __ldg(reinterpret_cast<const uint16_t*>(sb + 2 + lane * 2));
++        const uint32_t g0 = __ldg(&iqtab::iq3xxs_grid[qw & 0xFFu]);
++        const uint32_t g1 = __ldg(&iqtab::iq3xxs_grid[qw >> 8]);
+         out.w0 = static_cast<int>(iq_neg_bytes(g0, iq_sign_mask4(sgn & 0xFu)));
+         out.w1 = static_cast<int>(iq_neg_bytes(g1, iq_sign_mask4(sgn >> 4)));
+     } else if constexpr (CODE == DC_IQ3_S) {
+         const float d = iq_fp16(iq_rd16(sb));
+-        const uint8_t scb = sb[106 + (ib >> 1)];
++        const uint8_t scb = __ldg(sb + 106 + (ib >> 1));
+         out.s0 = d * static_cast<float>(1 + 2 * ((ib & 1) ? (scb >> 4) : (scb & 0x0Fu)));
+-        const uint8_t hb = sb[66 + ib];
+-        const uint32_t i0 = static_cast<uint32_t>(sb[2 + lane * 2 + 0]) | ((static_cast<uint32_t>(hb) << (8 - 2 * sub)) & 256u);
+-        const uint32_t i1 = static_cast<uint32_t>(sb[2 + lane * 2 + 1]) | ((static_cast<uint32_t>(hb) << (7 - 2 * sub)) & 256u);
++        const uint8_t hb = __ldg(sb + 66 + ib);
++        const uint32_t qw = __ldg(reinterpret_cast<const uint16_t*>(sb + 2 + lane * 2));
++        const uint32_t i0 = (qw & 0xFFu) | ((static_cast<uint32_t>(hb) << (8 - 2 * sub)) & 256u);
++        const uint32_t i1 = (qw >> 8) | ((static_cast<uint32_t>(hb) << (7 - 2 * sub)) & 256u);
+         const uint32_t g0 = __ldg(&iqtab::iq3s_grid[i0]);
+         const uint32_t g1 = __ldg(&iqtab::iq3s_grid[i1]);
+-        const uint8_t sgn = sb[74 + lane];
++        const uint8_t sgn = __ldg(sb + 74 + lane);
+         out.w0 = static_cast<int>(iq_neg_bytes(g0, iq_sign_mask4(sgn & 0xFu)));
+         out.w1 = static_cast<int>(iq_neg_bytes(g1, iq_sign_mask4(sgn >> 4)));
+     } else if constexpr (CODE == DC_IQ4_XS) {
+diff --git a/engine/src/nemochonk/ncx/ncx_iq_experts.cuh b/engine/src/nemochonk/ncx/ncx_iq_experts.cuh
+index 5d8cea2f6..caba289b1 100644
+--- a/engine/src/nemochonk/ncx/ncx_iq_experts.cuh
++++ b/engine/src/nemochonk/ncx/ncx_iq_experts.cuh
+@@ -1206,6 +1206,419 @@ inline void launch_iq_dp4a_grouped(
+     if (g_probe) g_probe("x_w2");
+ }
+ 
++// ============================================================================
++// 4. Turing (sm_75) grouped INT8 Tensor Core prefill: mma.sync.aligned.m8n8k16 s8
++//    (m16n8k32 / m16n8k16 s8 are sm_80+ only; m8n8k16 s8 is the sm_75 IMMA shape).
++//    Same int8 latent (zq) / Q8_1 activation (aq) planes and per-32-block float scale folding as the
++//    sm_80 TC path; up to 32 pairs per expert work item (vs 8 in the dp4a fallback): the weights of an
++//    expert are decoded once per 32 token-expert pairs instead of 8, and each decoded 8-weight lane
++//    group feeds two K=16 mma steps (A bytes tig*8+h*4 -> hardware slot h*16+tig*4 with the same
++//    permutation on B), so every weight is decoded exactly once.
++// ============================================================================
++#if !defined(STRATA_USE_HIP)
++__device__ __forceinline__ void iq_mma_s8_m8n8k16_out(int& c0, int& c1, uint32_t a, uint32_t b) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800
++    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
++                 : "=r"(c0), "=r"(c1)
++                 : "r"(a), "r"(b), "r"(0), "r"(0));
++#else
++    (void)a; (void)b; c0 = 0; c1 = 0;
++#endif
++}
++__device__ __forceinline__ void iq_mma_s8_m8n8k16_acc(int& c0, int& c1, uint32_t a, uint32_t b) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800
++    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
++                 : "+r"(c0), "+r"(c1)
++                 : "r"(a), "r"(b));
++#else
++    (void)a; (void)b;
++#endif
++}
++__device__ __forceinline__ void iq_mma_s8_m8n8k16(int (&c)[2], uint32_t a, uint32_t b, int c0, int c1) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800
++    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%4,%5};\n"
++                 : "=r"(c[0]), "=r"(c[1])
++                 : "r"(a), "r"(b), "r"(c0), "r"(c1));
++#else
++    (void)a; (void)b; c[0] = c0; c[1] = c1;
++#endif
++}
++
++constexpr int TC75_GPC = 64;  // pairs per expert work item (4 tiles of 8 tokens)
++constexpr int TC75_XS = 304;  // smem row stride (bytes) of one 256-weight superblock of activations
++constexpr int TC75_NT = 8;
++
++inline bool device_is_sm75(int dev) {
++    static int sm_cache[16] = {};
++    if (sm_cache[dev] == 0) {
++        int maj = 0, min = 0;
++        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
++        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
++        sm_cache[dev] = maj * 10 + min;
++    }
++    return sm_cache[dev] == 75;
++}
++
++inline bool iq_tc75_supported(int code) {
++    return code == DC_IQ1_S || code == DC_IQ1_M || code == DC_IQ2_XXS || code == DC_IQ2_XS || code == DC_IQ2_S ||
++           code == DC_IQ3_XXS || code == DC_IQ3_S || code == DC_IQ4_XS;
++}
++
++template <int CODE>
++__device__ __forceinline__ void tc75_row_accum(float (&acc)[TC75_NT][2], int ntl, const IqLaneW& w, const int8_t (&xs)[TC75_GPC][TC75_XS],
++                                               const float2 (&xd)[TC75_GPC][8], int ib, int g, int tig, int lane) {
++    constexpr bool SPLIT = (CODE == DC_IQ2_S || CODE == DC_IQ2_XS || CODE == DC_IQ1_M);  // scale granularity 16 inside the 32-block
++    #pragma unroll
++    for (int n = 0; n < TC75_NT; ++n) {
++        if (n < ntl) {
++            const int2 bh = *reinterpret_cast<const int2*>(&xs[n * 8 + g][ib * 32 + tig * 8]);
++            const float dx0 = xd[n * 8 + 2 * tig][ib].x;
++            const float dx1 = xd[n * 8 + 2 * tig + 1][ib].x;
++            if constexpr (!SPLIT) {
++                int c[2] = {0, 0};
++                iq_mma_s8_m8n8k16(c, static_cast<uint32_t>(w.w0), static_cast<uint32_t>(bh.x), 0, 0);
++                iq_mma_s8_m8n8k16(c, static_cast<uint32_t>(w.w1), static_cast<uint32_t>(bh.y), c[0], c[1]);
++                acc[n][0] = fmaf(w.s0 * dx0, iq_i2f_fast(c[0]), acc[n][0]);
++                acc[n][1] = fmaf(w.s0 * dx1, iq_i2f_fast(c[1]), acc[n][1]);
++            } else {
++                const bool lo = (tig < 2);
++                const float sl = __shfl_sync(0xffffffffu, w.s0, lane & ~3);
++                const float sh = __shfl_sync(0xffffffffu, w.s0, (lane & ~3) + 2);
++                int cl[2] = {0, 0}, ch[2] = {0, 0};
++                iq_mma_s8_m8n8k16(cl, lo ? static_cast<uint32_t>(w.w0) : 0u, static_cast<uint32_t>(bh.x), 0, 0);
++                iq_mma_s8_m8n8k16(cl, lo ? static_cast<uint32_t>(w.w1) : 0u, static_cast<uint32_t>(bh.y), cl[0], cl[1]);
++                iq_mma_s8_m8n8k16(ch, lo ? 0u : static_cast<uint32_t>(w.w0), static_cast<uint32_t>(bh.x), 0, 0);
++                iq_mma_s8_m8n8k16(ch, lo ? 0u : static_cast<uint32_t>(w.w1), static_cast<uint32_t>(bh.y), ch[0], ch[1]);
++                acc[n][0] = fmaf(sl * dx0, iq_i2f_fast(cl[0]), acc[n][0]);
++                acc[n][0] = fmaf(sh * dx0, iq_i2f_fast(ch[0]), acc[n][0]);
++                acc[n][1] = fmaf(sl * dx1, iq_i2f_fast(cl[1]), acc[n][1]);
++                acc[n][1] = fmaf(sh * dx1, iq_i2f_fast(ch[1]), acc[n][1]);
++            }
++        }
++    }
++}
++
++// Pipelined accumulator for both output rows of one warp (row A, row B) sharing
++// the same activation fragment.  Instead of one serial (branch-guarded) chain
++// per token tile, all TC75_NT first-step IMMA are issued back to back followed
++// by the second step, then the scaled accumulation; bh/dx are loaded once for
++// both rows.  Same arithmetic and fp order as tc75_row_accum per (row, n).
++template <int CODE>
++__device__ __forceinline__ void tc75_row_accum_ab(float (&accA)[TC75_NT][2], float (&accB)[TC75_NT][2],
++                                                  const IqLaneW& wA, const IqLaneW& wB,
++                                                  const int8_t (&xs)[TC75_GPC][TC75_XS], const float (&xdf)[8][TC75_GPC],
++                                                  int ib, int g, int tig, int lane) {
++    constexpr bool SPLIT = (CODE == DC_IQ2_S || CODE == DC_IQ2_XS || CODE == DC_IQ1_M);
++    int2 bh[TC75_NT];
++    float dx0[TC75_NT], dx1[TC75_NT];
++    #pragma unroll
++    for (int n = 0; n < TC75_NT; ++n) {
++        bh[n] = *reinterpret_cast<const int2*>(&xs[n * 8 + g][ib * 32 + tig * 8]);
++        const float2 dxv = *reinterpret_cast<const float2*>(&xdf[ib][n * 8 + 2 * tig]);
++        dx0[n] = dxv.x;
++        dx1[n] = dxv.y;
++    }
++    if constexpr (!SPLIT) {
++        int a0[TC75_NT], a1[TC75_NT], b0[TC75_NT], b1[TC75_NT];
++        #pragma unroll
++        for (int n = 0; n < TC75_NT; ++n) {
++            iq_mma_s8_m8n8k16_out(a0[n], a1[n], static_cast<uint32_t>(wA.w0), static_cast<uint32_t>(bh[n].x));
++            iq_mma_s8_m8n8k16_out(b0[n], b1[n], static_cast<uint32_t>(wB.w0), static_cast<uint32_t>(bh[n].x));
++        }
++        #pragma unroll
++        for (int n = 0; n < TC75_NT; ++n) {
++            iq_mma_s8_m8n8k16_acc(a0[n], a1[n], static_cast<uint32_t>(wA.w1), static_cast<uint32_t>(bh[n].y));
++            iq_mma_s8_m8n8k16_acc(b0[n], b1[n], static_cast<uint32_t>(wB.w1), static_cast<uint32_t>(bh[n].y));
++        }
++        #pragma unroll
++        for (int n = 0; n < TC75_NT; ++n) {
++            const float sa0 = wA.s0 * dx0[n], sa1 = wA.s0 * dx1[n];
++            const float sb0 = wB.s0 * dx0[n], sb1 = wB.s0 * dx1[n];
++            accA[n][0] = fmaf(sa0, iq_i2f_fast(a0[n]), accA[n][0]);
++            accA[n][1] = fmaf(sa1, iq_i2f_fast(a1[n]), accA[n][1]);
++            accB[n][0] = fmaf(sb0, iq_i2f_fast(b0[n]), accB[n][0]);
++            accB[n][1] = fmaf(sb1, iq_i2f_fast(b1[n]), accB[n][1]);
++        }
++    } else {
++        const float slA = __shfl_sync(0xffffffffu, wA.s0, lane & ~3);
++        const float shA = __shfl_sync(0xffffffffu, wA.s0, (lane & ~3) + 2);
++        const float slB = __shfl_sync(0xffffffffu, wB.s0, lane & ~3);
++        const float shB = __shfl_sync(0xffffffffu, wB.s0, (lane & ~3) + 2);
++        const bool lo = (tig < 2);
++        const uint32_t aLo0 = lo ? static_cast<uint32_t>(wA.w0) : 0u, aLo1 = lo ? static_cast<uint32_t>(wA.w1) : 0u;
++        const uint32_t aHi0 = lo ? 0u : static_cast<uint32_t>(wA.w0), aHi1 = lo ? 0u : static_cast<uint32_t>(wA.w1);
++        const uint32_t bLo0 = lo ? static_cast<uint32_t>(wB.w0) : 0u, bLo1 = lo ? static_cast<uint32_t>(wB.w1) : 0u;
++        const uint32_t bHi0 = lo ? 0u : static_cast<uint32_t>(wB.w0), bHi1 = lo ? 0u : static_cast<uint32_t>(wB.w1);
++        {
++            int t0[TC75_NT], t1[TC75_NT];
++            #pragma unroll
++            for (int n = 0; n < TC75_NT; ++n) iq_mma_s8_m8n8k16_out(t0[n], t1[n], aLo0, static_cast<uint32_t>(bh[n].x));
++            #pragma unroll
++            for (int n = 0; n < TC75_NT; ++n) iq_mma_s8_m8n8k16_acc(t0[n], t1[n], aLo1, static_cast<uint32_t>(bh[n].y));
++            #pragma unroll
++            for (int n = 0; n < TC75_NT; ++n) {
++                accA[n][0] = fmaf(slA * dx0[n], iq_i2f_fast(t0[n]), accA[n][0]);
++                accA[n][1] = fmaf(slA * dx1[n], iq_i2f_fast(t1[n]), accA[n][1]);
++            }
++        }
++        {
++            int t0[TC75_NT], t1[TC75_NT];
++            #pragma unroll
++            for (int n = 0; n < TC75_NT; ++n) iq_mma_s8_m8n8k16_out(t0[n], t1[n], aHi0, static_cast<uint32_t>(bh[n].x));
++            #pragma unroll
++            for (int n = 0; n < TC75_NT; ++n) iq_mma_s8_m8n8k16_acc(t0[n], t1[n], aHi1, static_cast<uint32_t>(bh[n].y));
++            #pragma unroll
++            for (int n = 0; n < TC75_NT; ++n) {
++                accA[n][0] = fmaf(shA * dx0[n], iq_i2f_fast(t0[n]), accA[n][0]);
++                accA[n][1] = fmaf(shA * dx1[n], iq_i2f_fast(t1[n]), accA[n][1]);
++            }
++        }
++        {
++            int t0[TC75_NT], t1[TC75_NT];
++            #pragma unroll
++            for (int n = 0; n < TC75_NT; ++n) iq_mma_s8_m8n8k16_out(t0[n], t1[n], bLo0, static_cast<uint32_t>(bh[n].x));
++            #pragma unroll
++            for (int n = 0; n < TC75_NT; ++n) iq_mma_s8_m8n8k16_acc(t0[n], t1[n], bLo1, static_cast<uint32_t>(bh[n].y));
++            #pragma unroll
++            for (int n = 0; n < TC75_NT; ++n) {
++                accB[n][0] = fmaf(slB * dx0[n], iq_i2f_fast(t0[n]), accB[n][0]);
++                accB[n][1] = fmaf(slB * dx1[n], iq_i2f_fast(t1[n]), accB[n][1]);
++            }
++        }
++        {
++            int t0[TC75_NT], t1[TC75_NT];
++            #pragma unroll
++            for (int n = 0; n < TC75_NT; ++n) iq_mma_s8_m8n8k16_out(t0[n], t1[n], bHi0, static_cast<uint32_t>(bh[n].x));
++            #pragma unroll
++            for (int n = 0; n < TC75_NT; ++n) iq_mma_s8_m8n8k16_acc(t0[n], t1[n], bHi1, static_cast<uint32_t>(bh[n].y));
++            #pragma unroll
++            for (int n = 0; n < TC75_NT; ++n) {
++                accB[n][0] = fmaf(shB * dx0[n], iq_i2f_fast(t0[n]), accB[n][0]);
++                accB[n][1] = fmaf(shB * dx1[n], iq_i2f_fast(t1[n]), accB[n][1]);
++            }
++        }
++    }
++}
++
++template <int CODE>
++__global__ void __launch_bounds__(256) k_iq_tc75_w1(
++    const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
++    const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
++    const int8_t* __restrict__ zq, const float2* __restrict__ zd, int K10, float clamp_scale, int8_t* __restrict__ aq) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800
++    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
++                        (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 : 136;
++    const int rtile = (int)blockIdx.x, it = (int)blockIdx.y;
++    if (it >= *ng) return;
++    const int cnt = wl_c[it], s0 = wl_s[it];
++    const ExpDesc d = tab[wl_e[it]];
++    if (d.base == nullptr || d.c1 != CODE) return;
++    __shared__ __align__(16) int8_t xs[TC75_GPC][TC75_XS];
++    __shared__ __align__(16) float xdf[8][TC75_GPC];
++    __shared__ __align__(16) float sh[8][128];
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
++    const int ntl = (cnt + 7) >> 3;
++    const int rA = rtile * 128 + warp * 16 + g, rB = rA + 8;
++    float accA[TC75_NT][2], accB[TC75_NT][2];
++    #pragma unroll
++    for (int n = 0; n < TC75_NT; ++n) { accA[n][0] = accA[n][1] = accB[n][0] = accB[n][1] = 0.0f; }
++
++    #pragma unroll 1
++    for (int sbi = 0; sbi < 3; ++sbi) {
++        __syncthreads();
++        for (int i = tid; i < cnt * 16; i += 256) {
++            const int q = i >> 4, c16 = i & 15;
++            const int tok = order[s0 + q] / K10;
++            *reinterpret_cast<uint4*>(&xs[q][c16 * 16]) = *reinterpret_cast<const uint4*>(zq + (size_t)tok * 768 + sbi * 256 + c16 * 16);
++        }
++        for (int i = tid; i < TC75_GPC * 8; i += 256) {
++            const int q = i >> 3, j = i & 7;
++            xdf[j][q] = (q < cnt) ? zd[(size_t)(order[s0 + q] / K10) * 24 + sbi * 8 + j].x : 0.0f;
++        }
++        __syncthreads();
++        const uint8_t* rowA = d.base + ((size_t)rA * 3 + sbi) * SBB;
++        const uint8_t* rowB = rowA + (size_t)8 * 3 * SBB;
++        #pragma unroll 1
++        for (int ib = 0; ib < 8; ++ib) {
++            IqLaneW wA, wB;
++            iq_decode_lane<CODE>(rowA, ib * 4 + tig, wA);
++            iq_decode_lane<CODE>(rowB, ib * 4 + tig, wB);
++            tc75_row_accum_ab<CODE>(accA, accB, wA, wB, xs, xdf, ib, g, tig, lane);
++        }
++    }
++    for (int n = 0; n < ntl; ++n) {
++        __syncthreads();
++        const int rr = warp * 16 + g;
++        sh[2 * tig + 0][rr] = accA[n][0];
++        sh[2 * tig + 1][rr] = accA[n][1];
++        sh[2 * tig + 0][rr + 8] = accB[n][0];
++        sh[2 * tig + 1][rr + 8] = accB[n][1];
++        __syncthreads();
++        const int q = n * 8 + warp;
++        if (q < cnt) {
++            const int p = order[s0 + q];
++            const float4 hv = *reinterpret_cast<const float4*>(&sh[warp][lane * 4]);
++            float v[4] = {act_relu2(hv.x, clamp_scale), act_relu2(hv.y, clamp_scale), act_relu2(hv.z, clamp_scale), act_relu2(hv.w, clamp_scale)};
++            uint32_t qw;
++            float2 ds;
++            iq_quant32_warp(v, lane, qw, ds);
++            int8_t* ap = aq + (size_t)p * 8192;
++            *reinterpret_cast<uint32_t*>(ap + rtile * 128 + lane * 4) = qw;
++            if ((lane & 7) == 0) reinterpret_cast<float2*>(ap + 4096)[rtile * 4 + (lane >> 3)] = ds;
++        }
++    }
++#else
++    (void)tab; (void)order; (void)wl_e; (void)wl_s; (void)wl_c; (void)ng; (void)zq; (void)zd; (void)K10; (void)clamp_scale; (void)aq;
++#endif
++}
++
++template <int CODE>
++__global__ void __launch_bounds__(256) k_iq_tc75_w2(
++    const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
++    const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
++    const int8_t* __restrict__ aq, float* __restrict__ y) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800
++    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
++                        (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 : 136;
++    const int rtile = (int)blockIdx.x, it = (int)blockIdx.y;
++    if (it >= *ng) return;
++    const int cnt = wl_c[it], s0 = wl_s[it];
++    const ExpDesc d = tab[wl_e[it]];
++    if (d.base == nullptr || d.c2 != CODE) return;
++    __shared__ __align__(16) int8_t xs[TC75_GPC][TC75_XS];
++    __shared__ __align__(16) float xdf[8][TC75_GPC];
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
++    const int ntl = (cnt + 7) >> 3;
++    const int rA = rtile * 128 + warp * 16 + g, rB = rA + 8;
++    const uint8_t* base = d.base + d.w2off;
++    float accA[TC75_NT][2], accB[TC75_NT][2];
++    #pragma unroll
++    for (int n = 0; n < TC75_NT; ++n) { accA[n][0] = accA[n][1] = accB[n][0] = accB[n][1] = 0.0f; }
++
++    #pragma unroll 1
++    for (int sb = 0; sb < 16; ++sb) {
++        __syncthreads();
++        for (int i = tid; i < cnt * 16; i += 256) {
++            const int q = i >> 4, c16 = i & 15;
++            const int p = order[s0 + q];
++            *reinterpret_cast<uint4*>(&xs[q][c16 * 16]) = *reinterpret_cast<const uint4*>(aq + (size_t)p * 8192 + sb * 256 + c16 * 16);
++        }
++        for (int i = tid; i < TC75_GPC * 8; i += 256) {
++            const int q = i >> 3, j = i & 7;
++            xdf[j][q] = (q < cnt) ? reinterpret_cast<const float2*>(aq + (size_t)order[s0 + q] * 8192 + 4096)[sb * 8 + j].x : 0.0f;
++        }
++        __syncthreads();
++        const uint8_t* rowA = base + ((size_t)rA * 16 + sb) * SBB;
++        const uint8_t* rowB = rowA + (size_t)8 * 16 * SBB;
++        #pragma unroll 1
++        for (int ib = 0; ib < 8; ++ib) {
++            IqLaneW wA, wB;
++            iq_decode_lane<CODE>(rowA, ib * 4 + tig, wA);
++            iq_decode_lane<CODE>(rowB, ib * 4 + tig, wB);
++            tc75_row_accum_ab<CODE>(accA, accB, wA, wB, xs, xdf, ib, g, tig, lane);
++        }
++    }
++    #pragma unroll
++    for (int n = 0; n < TC75_NT; ++n) {
++        const int q0 = n * 8 + 2 * tig, q1 = q0 + 1;
++        if (q0 < cnt) {
++            const int p = order[s0 + q0];
++            y[(size_t)p * 768 + rA] = accA[n][0];
++            y[(size_t)p * 768 + rB] = accB[n][0];
++        }
++        if (q1 < cnt) {
++            const int p = order[s0 + q1];
++            y[(size_t)p * 768 + rA] = accA[n][1];
++            y[(size_t)p * 768 + rB] = accB[n][1];
++        }
++    }
++#else
++    (void)tab; (void)order; (void)wl_e; (void)wl_s; (void)wl_c; (void)ng; (void)aq; (void)y;
++#endif
++}
++
++inline void launch_iq_tc75_w1(int code, const ExpDesc* tab, const int* order, const int* wl_e, const int* wl_s, const int* wl_c,
++                              const int* ng, const int8_t* zq, const float2* zd, int K10, float clamp_scale, int8_t* aq, int need2, cudaStream_t st) {
++#define NCX_TC75_W1(CODE) k_iq_tc75_w1<CODE><<<dim3(32, need2), 256, 0, st>>>(tab, order, wl_e, wl_s, wl_c, ng, zq, zd, K10, clamp_scale, aq)
++    switch (code) {
++        case DC_IQ1_S:   NCX_TC75_W1(DC_IQ1_S); break;
++        case DC_IQ1_M:   NCX_TC75_W1(DC_IQ1_M); break;
++        case DC_IQ2_XXS: NCX_TC75_W1(DC_IQ2_XXS); break;
++        case DC_IQ2_XS:  NCX_TC75_W1(DC_IQ2_XS); break;
++        case DC_IQ2_S:   NCX_TC75_W1(DC_IQ2_S); break;
++        case DC_IQ3_XXS: NCX_TC75_W1(DC_IQ3_XXS); break;
++        case DC_IQ3_S:   NCX_TC75_W1(DC_IQ3_S); break;
++        case DC_IQ4_XS:  NCX_TC75_W1(DC_IQ4_XS); break;
++        default: break;
++    }
++#undef NCX_TC75_W1
++}
++
++inline void launch_iq_tc75_w2(int code, const ExpDesc* tab, const int* order, const int* wl_e, const int* wl_s, const int* wl_c,
++                              const int* ng, const int8_t* aq, float* y, int need2, cudaStream_t st) {
++#define NCX_TC75_W2(CODE) k_iq_tc75_w2<CODE><<<dim3(6, need2), 256, 0, st>>>(tab, order, wl_e, wl_s, wl_c, ng, aq, y)
++    switch (code) {
++        case DC_IQ1_S:   NCX_TC75_W2(DC_IQ1_S); break;
++        case DC_IQ1_M:   NCX_TC75_W2(DC_IQ1_M); break;
++        case DC_IQ2_XXS: NCX_TC75_W2(DC_IQ2_XXS); break;
++        case DC_IQ2_XS:  NCX_TC75_W2(DC_IQ2_XS); break;
++        case DC_IQ2_S:   NCX_TC75_W2(DC_IQ2_S); break;
++        case DC_IQ3_XXS: NCX_TC75_W2(DC_IQ3_XXS); break;
++        case DC_IQ3_S:   NCX_TC75_W2(DC_IQ3_S); break;
++        case DC_IQ4_XS:  NCX_TC75_W2(DC_IQ4_XS); break;
++        default: break;
++    }
++#undef NCX_TC75_W2
++}
++
++inline bool launch_iq_tc75_chain(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
++                                 ExpertScratch& sc, GroupedScratch& gs, int dev, cudaStream_t st) {
++    static const int tc75_env = std::getenv("NCX_IQ_TC75") ? std::atoi(std::getenv("NCX_IQ_TC75")) : 1;
++    if (!tc75_env || !device_is_sm75(dev)) return false;
++    if (!iq_tc75_supported(g_iq_host_c1) || !iq_tc75_supported(g_iq_host_c2)) return false;
++    int need2 = 512 + (np + TC75_GPC - 1) / TC75_GPC;
++    if (need2 > np) need2 = np;
++    if (need2 < 1) need2 = 1;
++    if (need2 > 65535) return false;
++    if (np > gs.cap || need2 > gs.cap2) {
++        if (gs.order) { cudaFree(gs.order); cudaFree(gs.wl); cudaFree(gs.ng); }
++        const int cap = std::max(np, 1 << 15);
++        const int cap2 = 512 + (cap + TC75_GPC - 1) / TC75_GPC;
++        if (cudaMalloc(&gs.order, (size_t)cap * 4) != cudaSuccess ||
++            cudaMalloc(&gs.wl, (size_t)cap2 * 12) != cudaSuccess ||
++            cudaMalloc(&gs.ng, 4) != cudaSuccess) {
++            std::fprintf(stderr, "ncx: iq tc75 grouped scratch alloc failed\n");
++            std::abort();
++        }
++        gs.cap = cap;
++        gs.cap2 = cap2;
++    }
++    if (g_cur_T > g_iq_zq_cap[dev]) {
++        if (g_iq_zq[dev]) { cudaFree(g_iq_zq[dev]); cudaFree(g_iq_zd[dev]); }
++        g_iq_zq_cap[dev] = std::max(g_cur_T, 1024);
++        if (cudaMalloc(&g_iq_zq[dev], (size_t)g_iq_zq_cap[dev] * 768) != cudaSuccess ||
++            cudaMalloc(&g_iq_zd[dev], (size_t)g_iq_zq_cap[dev] * 24 * sizeof(float2)) != cudaSuccess) {
++            std::fprintf(stderr, "ncx: iq tc75 latent scratch alloc failed\n");
++            std::abort();
++        }
++    }
++    int* wl_e = gs.wl;
++    int* wl_s = gs.wl + gs.cap2;
++    int* wl_c = gs.wl + 2 * gs.cap2;
++    k_group_pairs_t<TC75_GPC><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, wl_e, wl_s, wl_c, gs.ng);
++    k_iq_zq<<<g_cur_T, 192, 0, st>>>(sc.z, g_iq_zq[dev], g_iq_zd[dev]);
++    if (g_expert_mode != 2) {
++        launch_iq_tc75_w1(g_iq_host_c1, tab, gs.order, wl_e, wl_s, wl_c, gs.ng, g_iq_zq[dev], g_iq_zd[dev], K10, clamp_scale, sc.aq, need2, st);
++    }
++    if (g_probe) g_probe("x_w1");
++    if (g_expert_mode != 1) {
++        launch_iq_tc75_w2(g_iq_host_c2, tab, gs.order, wl_e, wl_s, wl_c, gs.ng, sc.aq, sc.y, need2, st);
++    }
++    if (g_probe) g_probe("x_w2");
++    return true;
++}
++#endif  // !STRATA_USE_HIP
++
+ // Unified launcher for all GSQ-RCO IQ* / R4 MoE expert calls
+ inline void launch_iq_experts(
+     const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
+@@ -1215,6 +1628,15 @@ inline void launch_iq_experts(
+     cudaGetDevice(&dev);
+     dev &= 15;
+ 
++    // 0. Optional sm_75 IMMA path for decode windows: NCX_IQ_TC75_DEC=1 (T=2..8), 2 (T=1..8)
++    static const int tc75_dec = std::getenv("NCX_IQ_TC75_DEC") ? std::atoi(std::getenv("NCX_IQ_TC75_DEC")) : 0;
++#if !defined(STRATA_USE_HIP)
++    if (tc75_dec && g_cur_T < 16 && g_cur_T >= (tc75_dec >= 2 ? 1 : 2) && device_is_sm75(dev) &&
++        iq_tc75_supported(g_iq_host_c1) && iq_tc75_supported(g_iq_host_c2)) {
++        if (launch_iq_tc75_chain(tab, d_ids, d_pairs, np, K10, clamp_scale, sc, g_gs[dev], dev, st)) return;
++    }
++#endif
++
+     // 1. Prefill (T >= 16): grouped INT8 Tensor Core (sm_80+) or grouped dp4a (sm_70/sm_75)
+     static const int grp_env = std::getenv("NCX_IQ_GROUPED") ? std::atoi(std::getenv("NCX_IQ_GROUPED")) : 1;
+     if (grp_env != 0 && g_cur_T >= 16) {
+@@ -1222,6 +1644,9 @@ inline void launch_iq_experts(
+             if (g_cur_T >= 512) launch_iq_tc_chain<4>(tab, d_ids, d_pairs, np, K10, clamp_scale, sc, g_gs[dev], dev, st);
+             else                launch_iq_tc_chain<2>(tab, d_ids, d_pairs, np, K10, clamp_scale, sc, g_gs[dev], dev, st);
+         } else {
++#if !defined(STRATA_USE_HIP)
++            if (launch_iq_tc75_chain(tab, d_ids, d_pairs, np, K10, clamp_scale, sc, g_gs[dev], dev, st)) return;
++#endif
+             launch_iq_dp4a_grouped(tab, d_ids, d_pairs, np, K10, clamp_scale, sc, g_gs[dev], dev, st);
+         }
+         return;
+diff --git a/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh b/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
+index fa0e1d9fa..18945ae28 100644
+--- a/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
++++ b/engine/src/nemochonk/ncx/ncx_iq_trunk.cuh
+@@ -144,10 +144,105 @@ __global__ void __launch_bounds__(256) k_gemv_iq_q8(
+     }
+ }
+ 
++// Decode fast path (M<=2, K<=4096): stage the whole quantized activation in shared once (single barrier)
++// and stream all weight superblocks with no further barriers, so several weight loads stay in flight per
++// warp. Bit-identical to k_gemv_iq_q8 (same lane mapping and per-superblock accumulation order).
++template <int CODE, int MT, typename OutT>
++__global__ void __launch_bounds__(256) k_gemv_iq_full(
++    const uint8_t* __restrict__ raw, const int8_t* __restrict__ xq, const float2* __restrict__ xd,
++    const __nv_bfloat16* __restrict__ xbf, int act, float cs,
++    int M, int N, int K, int ld_y, int col_off, OutT* __restrict__ y) {
++    ncpdl::trigger();
++    ncpdl::wait();
++    const int tid  = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int row  = blockIdx.x * 8 + warp;
++    const int nsb  = K >> 8;
++    const int nb32 = K >> 5;
++    constexpr int SBB = (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
++                        (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
++                        (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
++
++    __shared__ __align__(16) int8_t s_xq[MT][4096];
++    __shared__ __align__(16) float2 s_xd[MT][128];
++
++    if (xbf != nullptr) {
++        // In-kernel activation quantization (bit-identical to k_iq_quant_act) -> no separate launch.
++        const int nch = K >> 7;
++        for (int ch = warp; ch < nch; ch += 8) {
++            #pragma unroll
++            for (int m = 0; m < MT; ++m) {
++                if (m < M) {
++                    const __nv_bfloat16* xr = xbf + (size_t)m * K + ch * 128 + lane * 4;
++                    float v[4];
++                    #pragma unroll
++                    for (int i = 0; i < 4; ++i) {
++                        const float f = __bfloat162float(xr[i]);
++                        v[i] = act ? act_relu2(f, cs) : f;
++                    }
++                    uint32_t qw; float2 ds;
++                    iq_quant32_warp(v, lane, qw, ds);
++                    *reinterpret_cast<uint32_t*>(&s_xq[m][ch * 128 + lane * 4]) = qw;
++                    if ((lane & 7) == 0) s_xd[m][ch * 4 + (lane >> 3)] = ds;
++                }
++            }
++        }
++    } else {
++        const int v4 = K >> 4;
++        #pragma unroll
++        for (int m = 0; m < MT; ++m) {
++            if (m < M) {
++                const int4* src = reinterpret_cast<const int4*>(xq + (size_t)m * K);
++                int4* dst = reinterpret_cast<int4*>(&s_xq[m][0]);
++                for (int i = tid; i < v4; i += 256) dst[i] = src[i];
++                for (int i = tid; i < nb32; i += 256) s_xd[m][i] = xd[(size_t)m * nb32 + i];
++            }
++        }
++    }
++    __syncthreads();
++
++    const uint8_t* rowp = (row < N) ? (raw + (size_t)row * (size_t)nsb * (size_t)SBB) : nullptr;
++    float acc[MT];
++    #pragma unroll
++    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
++    if (rowp != nullptr) {
++        #pragma unroll 4
++        for (int sb = 0; sb < nsb; ++sb) {
++            IqLaneW w;
++            iq_decode_lane<CODE>(rowp + (size_t)sb * (size_t)SBB, lane, w);
++            #pragma unroll
++            for (int m = 0; m < MT; ++m) {
++                if (m < M) acc[m] += iq_lane_dot_q8<CODE>(w, s_xq[m] + sb * 256, s_xd[m] + sb * 8, lane);
++            }
++        }
++    }
++    if (row < N) {
++        #pragma unroll
++        for (int m = 0; m < MT; ++m) {
++            if (m < M) {
++                float v = acc[m];
++                #pragma unroll
++                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++                if (lane == 0) y[(size_t)m * ld_y + col_off + row] = cvt_out<OutT>(v);
++            }
++        }
++    }
++}
++
+ template <int CODE, typename OutT>
+ inline void dispatch_mt(const uint8_t* raw, const int8_t* xq, const float2* xd,
+-                        int M, int N, int K, int ld_y, int col_off, OutT* y, cudaStream_t st) {
++                        int M, int N, int K, int ld_y, int col_off, OutT* y, cudaStream_t st,
++                        const __nv_bfloat16* xbf = nullptr, int act = 0, float cs = 0.0f) {
+     const dim3 grid((N + 7) / 8);
++    static const bool full_on = !std::getenv("NCX_IQ_FULL") || std::atoi(std::getenv("NCX_IQ_FULL")) != 0;
++    if (full_on && M <= 4 && K <= 4096 && (K & 255) == 0) {
++        if (M == 1)      ncpdl::launch(k_gemv_iq_full<CODE, 1, OutT>, grid, dim3(256), 0, st, raw, xq, xd, xbf, act, cs, M, N, K, ld_y, col_off, y);
++        else if (M == 2) ncpdl::launch(k_gemv_iq_full<CODE, 2, OutT>, grid, dim3(256), 0, st, raw, xq, xd, xbf, act, cs, M, N, K, ld_y, col_off, y);
++        else if (M == 3) ncpdl::launch(k_gemv_iq_full<CODE, 3, OutT>, grid, dim3(256), 0, st, raw, xq, xd, xbf, act, cs, M, N, K, ld_y, col_off, y);
++        else             ncpdl::launch(k_gemv_iq_full<CODE, 4, OutT>, grid, dim3(256), 0, st, raw, xq, xd, xbf, act, cs, M, N, K, ld_y, col_off, y);
++        return;
++    }
+     if (M == 1)      ncpdl::launch(k_gemv_iq_q8<CODE, 1, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+     else if (M == 2) ncpdl::launch(k_gemv_iq_q8<CODE, 2, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+     else if (M == 3) ncpdl::launch(k_gemv_iq_q8<CODE, 3, OutT>, grid, dim3(256), 0, st, raw, xq, xd, M, N, K, ld_y, col_off, y);
+@@ -158,36 +253,37 @@ inline void dispatch_mt(const uint8_t* raw, const int8_t* xq, const float2* xd,
+ 
+ template <typename OutT>
+ inline void dispatch_code(int code, const uint8_t* raw, const int8_t* xq, const float2* xd,
+-                          int M, int N, int K, int ld_y, int col_off, OutT* y, cudaStream_t st) {
++                          int M, int N, int K, int ld_y, int col_off, OutT* y, cudaStream_t st,
++                          const __nv_bfloat16* xbf = nullptr, int act = 0, float cs = 0.0f) {
+     if constexpr (sizeof(OutT) == 4) {
+         // Float output is only used by lm_head (IQ4_XS / Q4_K / Q8_0, plus fallback to R4/IQ if ever needed)
+         switch (code) {
+-            case DC_IQ4_XS:       dispatch_mt<DC_IQ4_XS, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_Q4_K:         dispatch_mt<DC_Q4_K, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_Q8_0:         dispatch_mt<DC_Q8_0, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_R4_IQ3S_32:   dispatch_mt<DC_R4_IQ3S_32, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_IQ3_S:        dispatch_mt<DC_IQ3_S, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
++            case DC_IQ4_XS:       dispatch_mt<DC_IQ4_XS, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_Q4_K:         dispatch_mt<DC_Q4_K, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_Q8_0:         dispatch_mt<DC_Q8_0, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_R4_IQ3S_32:   dispatch_mt<DC_R4_IQ3S_32, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_IQ3_S:        dispatch_mt<DC_IQ3_S, float>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
+             default: break;
+         }
+         return;
+     } else {
+         switch (code) {
+-            case DC_IQ1_S:        dispatch_mt<DC_IQ1_S, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_IQ1_M:        dispatch_mt<DC_IQ1_M, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_IQ2_XXS:      dispatch_mt<DC_IQ2_XXS, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_IQ2_XS:       dispatch_mt<DC_IQ2_XS, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_IQ2_S:        dispatch_mt<DC_IQ2_S, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_IQ3_XXS:      dispatch_mt<DC_IQ3_XXS, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_IQ3_S:        dispatch_mt<DC_IQ3_S, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_IQ4_XS:       dispatch_mt<DC_IQ4_XS, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_Q4_K:         dispatch_mt<DC_Q4_K, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_Q8_0:         dispatch_mt<DC_Q8_0, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_R4_IQ3S_32:   dispatch_mt<DC_R4_IQ3S_32, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_R4_IQ3XXS_32: dispatch_mt<DC_R4_IQ3XXS_32, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_R4_IQ2_32:    dispatch_mt<DC_R4_IQ2_32, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_R4_IQ1_32:    dispatch_mt<DC_R4_IQ1_32, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_R4_IQ2_16:    dispatch_mt<DC_R4_IQ2_16, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
+-            case DC_R4_IQ1_16:    dispatch_mt<DC_R4_IQ1_16, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st); break;
++            case DC_IQ1_S:        dispatch_mt<DC_IQ1_S, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_IQ1_M:        dispatch_mt<DC_IQ1_M, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_IQ2_XXS:      dispatch_mt<DC_IQ2_XXS, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_IQ2_XS:       dispatch_mt<DC_IQ2_XS, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_IQ2_S:        dispatch_mt<DC_IQ2_S, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_IQ3_XXS:      dispatch_mt<DC_IQ3_XXS, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_IQ3_S:        dispatch_mt<DC_IQ3_S, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_IQ4_XS:       dispatch_mt<DC_IQ4_XS, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_Q4_K:         dispatch_mt<DC_Q4_K, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_Q8_0:         dispatch_mt<DC_Q8_0, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_R4_IQ3S_32:   dispatch_mt<DC_R4_IQ3S_32, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_R4_IQ3XXS_32: dispatch_mt<DC_R4_IQ3XXS_32, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_R4_IQ2_32:    dispatch_mt<DC_R4_IQ2_32, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_R4_IQ1_32:    dispatch_mt<DC_R4_IQ1_32, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_R4_IQ2_16:    dispatch_mt<DC_R4_IQ2_16, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
++            case DC_R4_IQ1_16:    dispatch_mt<DC_R4_IQ1_16, OutT>(raw, xq, xd, M, N, K, ld_y, col_off, y, st, xbf, act, cs); break;
+             default: break;
+         }
+     }
+@@ -197,6 +293,13 @@ template <typename OutT>
+ inline void launch_gemv_iq_q8_impl(int code, const uint8_t* raw, const __nv_bfloat16* x,
+                                    int M, int N, int K, bool act, float cs, OutT* y, cudaStream_t st) {
+     TrunkSlot& s = slot_for(st);
++    static const bool full_on = !std::getenv("NCX_IQ_FULL") || std::atoi(std::getenv("NCX_IQ_FULL")) != 0;
++    static const bool fuse_on = std::getenv("NCX_IQ_FUSE") && std::atoi(std::getenv("NCX_IQ_FUSE")) != 0;
++    if (full_on && fuse_on && M <= 2 && K <= 4096 && (K & 255) == 0) {
++        // quantize the activation inside the GEMV kernel (one launch instead of quantize + gemv)
++        dispatch_code<OutT>(code, raw, s.xq, s.xd, M, N, K, N, 0, y, st, x, act ? 1 : 0, cs);
++        return;
++    }
+     if (act) ncpdl::launch(k_iq_quant_act<true>, dim3(K / 128, M), dim3(32), 0, st, x, K, cs, s.xq, s.xd);
+     else     ncpdl::launch(k_iq_quant_act<false>, dim3(K / 128, M), dim3(32), 0, st, x, K, cs, s.xq, s.xd);
+     dispatch_code<OutT>(code, raw, s.xq, s.xd, M, N, K, N, 0, y, st);
+@@ -348,6 +451,266 @@ __global__ void __launch_bounds__(256) k_gdp_in_iq6_fused(
+     }
+ }
+ 
++// Decode fast path (M<=2, K<=3072): single shared-memory copy of the whole quantized activation, one
++// barrier, then all superblocks stream with no further barriers (same math/order as k_gdp_in_iq6_fused).
++template <int CODE> __host__ __device__ constexpr int iq_sbb_bytes() {
++    return (CODE == DC_IQ1_S) ? 50 : (CODE == DC_IQ1_M) ? 56 : (CODE == DC_IQ2_XXS) ? 66 : (CODE == DC_IQ2_XS) ? 74 :
++           (CODE == DC_IQ2_S) ? 82 : (CODE == DC_IQ3_XXS) ? 98 : (CODE == DC_IQ3_S) ? 110 :
++           (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
++}
++
++// Wide-load decoder: identical result to iq_decode_lane, but reads the 8-byte qs chunk with one 64-bit load
++// (IQ4_XS) and the d/min header with one 32-bit load (Q4_K). Superblock bases are 8-byte aligned for both
++// codecs (SBB 136/144, row stride nsb*SBB), so these widenings are always safe.
++template <int CODE>
++__device__ __forceinline__ void iq_decode_lane_wide(const uint8_t* __restrict__ sb, int lane, IqLaneW& out) {
++    if constexpr (CODE == DC_IQ4_XS) {
++        const int ib  = lane >> 2;
++        const int sub = lane & 3;
++        out.s1 = 0.0f; out.is0 = 0; out.is1 = 0;
++        const uint32_t hdr = *reinterpret_cast<const uint32_t*>(sb);
++        const float d = iq_fp16(static_cast<uint16_t>(hdr));
++        const uint16_t sch = static_cast<uint16_t>(hdr >> 16);
++        const uint8_t scl = sb[4 + (ib >> 1)];
++        const int ls = static_cast<int>(((scl >> (4 * (ib & 1))) & 0x0Fu) | (((sch >> (2 * ib)) & 3u) << 4));
++        out.s0 = d * static_cast<float>(ls - 32);
++        const uint2 q = *reinterpret_cast<const uint2*>(sb + 8 + ib * 16 + (sub & 1) * 8);
++        const uint32_t u0 = q.x, u1 = q.y;
++        const uint32_t t0 = (sub < 2) ? (u0 & 0x0F0F0F0Fu) : ((u0 >> 4) & 0x0F0F0F0Fu);
++        const uint32_t t1 = (sub < 2) ? (u1 & 0x0F0F0F0Fu) : ((u1 >> 4) & 0x0F0F0F0Fu);
++        const uint32_t p0 = (t0 | (t0 >> 4)) & 0x00FF00FFu;
++        const uint32_t p1 = (t1 | (t1 >> 4)) & 0x00FF00FFu;
++        out.w0 = static_cast<int>(iq4nl_decode_nib4((p0 & 0xFFu) | (p0 >> 8)));
++        out.w1 = static_cast<int>(iq4nl_decode_nib4((p1 & 0xFFu) | (p1 >> 8)));
++    } else if constexpr (CODE == DC_Q4_K) {
++        const int ib  = lane >> 2;
++        const int sub = lane & 3;
++        out.is0 = 0; out.is1 = 0;
++        const uint32_t hdr = *reinterpret_cast<const uint32_t*>(sb);
++        const float d = iq_fp16(static_cast<uint16_t>(hdr));
++        const float dmin = iq_fp16(static_cast<uint16_t>(hdr >> 16));
++        uint8_t sc = 0, mn = 0;
++        iq_k4_sc_min(ib, sb + 4, sc, mn);
++        out.s0 = d * static_cast<float>(sc);
++        out.s1 = (sub == 0) ? (dmin * static_cast<float>(mn)) : 0.0f;
++        const uint2 q = *reinterpret_cast<const uint2*>(sb + 16 + ((ib >> 1) << 5) + sub * 8);
++        const uint32_t u0 = q.x, u1 = q.y;
++        out.w0 = static_cast<int>((ib & 1) ? ((u0 >> 4) & 0x0F0F0F0Fu) : (u0 & 0x0F0F0F0Fu));
++        out.w1 = static_cast<int>((ib & 1) ? ((u1 >> 4) & 0x0F0F0F0Fu) : (u1 & 0x0F0F0F0Fu));
++    } else {
++        iq_decode_lane<CODE>(sb, lane, out);
++    }
++}
++
++// Two-row dot: same arithmetic as two calls of iq_lane_dot_q8, sharing the activation loads (x int2 + xd float2)
++// and the int8 weight multiplies stay independent so both rows' dp4a chains interleave.
++template <int CODE>
++__device__ __forceinline__ void iq_lane_dot_q8_pair(const IqLaneW& wA, const IqLaneW& wB,
++                                                    const int8_t* __restrict__ xq_sb, const float2* __restrict__ xd_sb,
++                                                    int lane, float& oA, float& oB) {
++    const int ib  = lane >> 2;
++    const int sub = lane & 3;
++    const float2 xd = xd_sb[ib];
++    if constexpr (CODE >= DC_R4_IQ3S_32 && CODE <= DC_R4_IQ1_16) {
++        const int x0 = *reinterpret_cast<const int*>(xq_sb + ib * 32 + sub * 4);
++        const int x1 = *reinterpret_cast<const int*>(xq_sb + ib * 32 + 16 + sub * 4);
++        if constexpr (CODE == DC_R4_IQ2_16 || CODE == DC_R4_IQ1_16) {
++            const int dA0 = __dp4a(wA.w0, x0, 0), dA1 = __dp4a(wA.w1, x1, 0);
++            const int dB0 = __dp4a(wB.w0, x0, 0), dB1 = __dp4a(wB.w1, x1, 0);
++            oA = iq_i2f_fast(wA.is0 * dA0 + wA.is1 * dA1) * (wA.s0 * xd.x);
++            oB = iq_i2f_fast(wB.is0 * dB0 + wB.is1 * dB1) * (wB.s0 * xd.x);
++        } else {
++            int sA = __dp4a(wA.w0, x0, 0x4B400000);
++            int sB = __dp4a(wB.w0, x0, 0x4B400000);
++            sA = __dp4a(wA.w1, x1, sA);
++            sB = __dp4a(wB.w1, x1, sB);
++            oA = (__uint_as_float(static_cast<uint32_t>(sA)) - 12582912.0f) * (wA.s0 * xd.x);
++            oB = (__uint_as_float(static_cast<uint32_t>(sB)) - 12582912.0f) * (wB.s0 * xd.x);
++        }
++    } else {
++        const int2 x01 = *reinterpret_cast<const int2*>(xq_sb + lane * 8);
++        int sA = __dp4a(wA.w0, x01.x, 0x4B400000);
++        int sB = __dp4a(wB.w0, x01.x, 0x4B400000);
++        sA = __dp4a(wA.w1, x01.y, sA);
++        sB = __dp4a(wB.w1, x01.y, sB);
++        float dotA = (__uint_as_float(static_cast<uint32_t>(sA)) - 12582912.0f) * (wA.s0 * xd.x);
++        float dotB = (__uint_as_float(static_cast<uint32_t>(sB)) - 12582912.0f) * (wB.s0 * xd.x);
++        if constexpr (CODE == DC_Q4_K) {
++            dotA = fmaf(-wA.s1, xd.y, dotA);
++            dotB = fmaf(-wB.s1, xd.y, dotB);
++        }
++        oA = dotA;
++        oB = dotB;
++    }
++}
++
++// Two adjacent rows per warp, one shared activation tile per block: each row keeps its own superblock-order
++// accumulation (bit-identical to the single-row kernel); MT == M at every call site.
++template <int CODE, int MT>
++__device__ __forceinline__ void gdp_in_stream2(const uint8_t* __restrict__ base, int lrow, int nsb, int lane,
++                                               const int8_t* __restrict__ sx, const float2* __restrict__ sd,
++                                               float (&accA)[MT], float (&accB)[MT]) {
++    constexpr int SBB = iq_sbb_bytes<CODE>();
++    const size_t rstride = (size_t)nsb * (size_t)SBB;
++    const uint8_t* rowA = base + (size_t)lrow * rstride;
++    const uint8_t* rowB = rowA + rstride;
++    #pragma unroll 4
++    for (int sb = 0; sb < nsb; ++sb) {
++        IqLaneW wA, wB;
++        iq_decode_lane_wide<CODE>(rowA + (size_t)sb * (size_t)SBB, lane, wA);
++        iq_decode_lane_wide<CODE>(rowB + (size_t)sb * (size_t)SBB, lane, wB);
++        #pragma unroll
++        for (int m = 0; m < MT; ++m) {
++            float dA, dB;
++            iq_lane_dot_q8_pair<CODE>(wA, wB, sx + (size_t)m * 3072 + sb * 256, sd + (size_t)m * 96 + sb * 8, lane, dA, dB);
++            accA[m] += dA;
++            accB[m] += dB;
++        }
++    }
++}
++
++#define GDP_IN_STREAM_CASE(CC)                                                                                       \
++    case CC: {                                                                                                       \
++        gdp_in_stream2<CC, MT>(base, lrow, nsb, lane, &s_xq[0][0], &s_xd[0][0], accA, accB);                         \
++    } break;
++
++template <int MT>
++__global__ void __launch_bounds__(256) k_gdp_in_iq6_fused_full(
++    int c0, const uint8_t* __restrict__ r0, int n0,
++    int c1, const uint8_t* __restrict__ r1, int n1,
++    int c2, const uint8_t* __restrict__ r2, int n2,
++    int c3, const uint8_t* __restrict__ r3, int n3,
++    const __nv_bfloat16* __restrict__ wd, int nd,
++    const __nv_bfloat16* __restrict__ wb, int nb,
++    const __nv_bfloat16* __restrict__ x, const int8_t* __restrict__ xq, const float2* __restrict__ xd,
++    int M, int K, __nv_bfloat16* __restrict__ dst) {
++    ncpdl::trigger();
++    ncpdl::wait();
++    (void)M;
++    const int tid  = threadIdx.x;
++    const int warp = tid >> 5;
++    const int lane = tid & 31;
++    const int n01   = n0 + n1;
++    const int n012  = n01 + n2;
++    const int n0123 = n012 + n3;
++    const int ld_y  = n0123 + nd + nb;
++    const int gA = (blockIdx.x * 8 + warp) * 2;
++    const int gB = gA + 1;
++
++    __shared__ __align__(16) int8_t s_xq[MT][3072];
++    __shared__ __align__(16) float2 s_xd[MT][96];
++    {
++        const int v4 = K >> 4;
++        const int nb32 = K >> 5;
++        #pragma unroll
++        for (int m = 0; m < MT; ++m) {
++            const int4* src = reinterpret_cast<const int4*>(xq + (size_t)m * K);
++            int4* dstq = reinterpret_cast<int4*>(&s_xq[m][0]);
++            for (int i = tid; i < v4; i += 256) dstq[i] = src[i];
++            for (int i = tid; i < nb32; i += 256) s_xd[m][i] = xd[(size_t)m * nb32 + i];
++        }
++    }
++    __syncthreads();
++    if (gA >= ld_y) return;
++
++    if (gA >= n0123) {
++        // BF16 decay + beta rows: two independent GEMV rows per warp, activations shared.
++        const int idxA = gA - n0123, idxB = gB - n0123;
++        const bool isA_b = (idxA >= nd);
++        const int rA = isA_b ? (idxA - nd) : idxA;
++        const __nv_bfloat16* wrA = (isA_b ? wb : wd) + (size_t)rA * K;
++        const bool isB_b = (idxB >= nd);
++        const int rB = isB_b ? (idxB - nd) : idxB;
++        const __nv_bfloat16* wrB = (isB_b ? wb : wd) + (size_t)rB * K;
++        float accA[MT], accB[MT];
++        #pragma unroll
++        for (int m = 0; m < MT; ++m) { accA[m] = 0.0f; accB[m] = 0.0f; }
++        for (int c = lane * 4; c < K; c += 128) {
++            const uint2 wbA = *reinterpret_cast<const uint2*>(wrA + c);
++            const __nv_bfloat16* wpA = reinterpret_cast<const __nv_bfloat16*>(&wbA);
++            const float wA0 = __bfloat162float(wpA[0]), wA1 = __bfloat162float(wpA[1]);
++            const float wA2 = __bfloat162float(wpA[2]), wA3 = __bfloat162float(wpA[3]);
++            const uint2 wbB = *reinterpret_cast<const uint2*>(wrB + c);
++            const __nv_bfloat16* wpB = reinterpret_cast<const __nv_bfloat16*>(&wbB);
++            const float wB0 = __bfloat162float(wpB[0]), wB1 = __bfloat162float(wpB[1]);
++            const float wB2 = __bfloat162float(wpB[2]), wB3 = __bfloat162float(wpB[3]);
++            #pragma unroll
++            for (int m = 0; m < MT; ++m) {
++                const uint2 xb = *reinterpret_cast<const uint2*>(x + (size_t)m * K + c);
++                const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(&xb);
++                const float xv0 = __bfloat162float(xp[0]), xv1 = __bfloat162float(xp[1]);
++                const float xv2 = __bfloat162float(xp[2]), xv3 = __bfloat162float(xp[3]);
++                accA[m] = fmaf(wA0, xv0, accA[m]); accA[m] = fmaf(wA1, xv1, accA[m]);
++                accA[m] = fmaf(wA2, xv2, accA[m]); accA[m] = fmaf(wA3, xv3, accA[m]);
++                accB[m] = fmaf(wB0, xv0, accB[m]); accB[m] = fmaf(wB1, xv1, accB[m]);
++                accB[m] = fmaf(wB2, xv2, accB[m]); accB[m] = fmaf(wB3, xv3, accB[m]);
++            }
++        }
++        #pragma unroll
++        for (int m = 0; m < MT; ++m) {
++            float vA = accA[m], vB = accB[m];
++            #pragma unroll
++            for (int o = 16; o > 0; o >>= 1) {
++                vA += __shfl_xor_sync(0xffffffffu, vA, o);
++                vB += __shfl_xor_sync(0xffffffffu, vB, o);
++            }
++            if (lane == 0) {
++                dst[(size_t)m * ld_y + gA] = __float2bfloat16_rn(vA);
++                if (gB < ld_y) dst[(size_t)m * ld_y + gB] = __float2bfloat16_rn(vB);
++            }
++        }
++        return;
++    }
++
++    int code;
++    const uint8_t* base;
++    int lrow;
++    if (gA < n0)        { code = c0; base = r0; lrow = gA; }
++    else if (gA < n01)  { code = c1; base = r1; lrow = gA - n0; }
++    else if (gA < n012) { code = c2; base = r2; lrow = gA - n01; }
++    else                { code = c3; base = r3; lrow = gA - n012; }
++
++    const int nsb = K >> 8;
++    float accA[MT], accB[MT];
++    #pragma unroll
++    for (int m = 0; m < MT; ++m) { accA[m] = 0.0f; accB[m] = 0.0f; }
++
++    switch (code) {
++        GDP_IN_STREAM_CASE(DC_IQ1_S)
++        GDP_IN_STREAM_CASE(DC_IQ1_M)
++        GDP_IN_STREAM_CASE(DC_IQ2_XXS)
++        GDP_IN_STREAM_CASE(DC_IQ2_XS)
++        GDP_IN_STREAM_CASE(DC_IQ2_S)
++        GDP_IN_STREAM_CASE(DC_IQ3_XXS)
++        GDP_IN_STREAM_CASE(DC_IQ3_S)
++        GDP_IN_STREAM_CASE(DC_IQ4_XS)
++        GDP_IN_STREAM_CASE(DC_Q4_K)
++        GDP_IN_STREAM_CASE(DC_Q8_0)
++        GDP_IN_STREAM_CASE(DC_R4_IQ3S_32)
++        GDP_IN_STREAM_CASE(DC_R4_IQ3XXS_32)
++        GDP_IN_STREAM_CASE(DC_R4_IQ2_32)
++        GDP_IN_STREAM_CASE(DC_R4_IQ1_32)
++        GDP_IN_STREAM_CASE(DC_R4_IQ2_16)
++        GDP_IN_STREAM_CASE(DC_R4_IQ1_16)
++        default: break;
++    }
++
++    #pragma unroll
++    for (int m = 0; m < MT; ++m) {
++        float vA = accA[m], vB = accB[m];
++        #pragma unroll
++        for (int o = 16; o > 0; o >>= 1) {
++            vA += __shfl_xor_sync(0xffffffffu, vA, o);
++            vB += __shfl_xor_sync(0xffffffffu, vB, o);
++        }
++        if (lane == 0) {
++            dst[(size_t)m * ld_y + gA] = __float2bfloat16_rn(vA);
++            if (gB < ld_y) dst[(size_t)m * ld_y + gB] = __float2bfloat16_rn(vB);
++        }
++    }
++}
++#undef GDP_IN_STREAM_CASE
++
+ // Tiny strided BF16 GEMV fallback for GDP decay + beta when Q/K/V/Gate are not all R4
+ template <int MT>
+ __global__ void __launch_bounds__(256) k_gemv_bf16_pair_strided(
+@@ -404,7 +767,7 @@ inline void launch_gdp_in_iq6_impl(
+     const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
+     const int ld_y = ns[0] + ns[1] + ns[2] + ns[3] + n_decay + n_beta;
+     TrunkSlot& s = slot_for(st);
+-    ncpdl::launch(k_iq_quant_act<false>, dim3(K / 128, M), dim3(32), 0, st, x, K, 0.0f, s.xq, s.xd);
++    (void)s;
+     static const bool mix_fuse = !std::getenv("NCX_IQ_GDP6_MIX") || std::atoi(std::getenv("NCX_IQ_GDP6_MIX")) != 0;
+     const bool all_r4 = is_r4_iq_code(codes[0]) && is_r4_iq_code(codes[1]) &&
+                         is_r4_iq_code(codes[2]) && is_r4_iq_code(codes[3]);
+@@ -414,6 +777,17 @@ inline void launch_gdp_in_iq6_impl(
+                           ((ns[0] | ns[1] | ns[2] | ns[3]) & 7) == 0 && (K & 1023) == 0;
+     if (can_fuse) {
+         const dim3 grid((ld_y + 7) / 8);
++        static const bool full_on = !std::getenv("NCX_IQ_FULL") || std::atoi(std::getenv("NCX_IQ_FULL")) != 0;
++        if (full_on && M <= 4 && K <= 3072 && (ld_y & 1) == 0) {
++            const dim3 grid2((ld_y + 15) / 16);  // 8 warps/CTA, 2 adjacent rows per warp
++            ncpdl::launch(k_iq_quant_act<false>, dim3(K / 128, M), dim3(32), 0, st, x, K, 0.0f, s.xq, s.xd);
++            if (M == 1)      ncpdl::launch(k_gdp_in_iq6_fused_full<1>, grid2, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
++            else if (M == 2) ncpdl::launch(k_gdp_in_iq6_fused_full<2>, grid2, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
++            else if (M == 3) ncpdl::launch(k_gdp_in_iq6_fused_full<3>, grid2, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
++            else             ncpdl::launch(k_gdp_in_iq6_fused_full<4>, grid2, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
++            return;
++        }
++        ncpdl::launch(k_iq_quant_act<false>, dim3(K / 128, M), dim3(32), 0, st, x, K, 0.0f, s.xq, s.xd);
+         if (M == 1)      ncpdl::launch(k_gdp_in_iq6_fused<1>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+         else if (M == 2) ncpdl::launch(k_gdp_in_iq6_fused<2>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+         else if (M == 3) ncpdl::launch(k_gdp_in_iq6_fused<3>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+@@ -422,6 +796,7 @@ inline void launch_gdp_in_iq6_impl(
+         else             ncpdl::launch(k_gdp_in_iq6_fused<16>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+         return;
+     }
++    ncpdl::launch(k_iq_quant_act<false>, dim3(K / 128, M), dim3(32), 0, st, x, K, 0.0f, s.xq, s.xd);
+     int off = 0;
+     for (int p = 0; p < 4; ++p) {
+         dispatch_code<__nv_bfloat16>(codes[p], raws[p], s.xq, s.xd, M, ns[p], K, ld_y, off, dst, st);
+diff --git a/engine/src/nemochonk/ncx/ncx_kernels.cu b/engine/src/nemochonk/ncx/ncx_kernels.cu
+index a1719bb22..2ebe1d580 100644
+--- a/engine/src/nemochonk/ncx/ncx_kernels.cu
++++ b/engine/src/nemochonk/ncx/ncx_kernels.cu
+@@ -16,6 +16,9 @@
+ #include <cstring>
+ #include <vector>
+ #include "ncx_hip_dpp.cuh"  // RDNA2: register-file lane exchanges (bit-identical)
++#if !defined(STRATA_USE_HIP)
++#include <cublas_v2.h>
++#endif
+ 
+ 
+ namespace ncx {
+@@ -932,6 +935,9 @@ void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaSt
+ }
+ static int g_gguf_iq_experts = 0;
+ void set_gguf_iq_experts(bool on) { g_gguf_iq_experts = on ? 1 : 0; }
++// host copy of the current MoE layer's expert codes: selects the sm_75 IMMA prefill path (iqexp)
++static thread_local int g_iq_host_c1 = 0, g_iq_host_c2 = 0;
++void set_iq_host_codes(int c1, int c2) { g_iq_host_c1 = (c1 >= 32 && c1 <= 46) ? c1 : 0; g_iq_host_c2 = (c2 >= 32 && c2 <= 46) ? c2 : 0; }
+ 
+ #if defined(STRATA_USE_HIP)
+ #include "ncx_hip_iq_repack.cuh"
+@@ -2456,6 +2462,97 @@ bool launch_mqa_prefill_whole_row_q8(const __nv_bfloat16* q, const uint8_t* k_ca
+ #endif
+ }
+ 
++
++// build38: dense causal attention over the whole key range for all query rows that can use it:
++//   S = Q K^T (fp16 -> fp32), softmax (+ optional per-token sparse mask from the indexer top-k), O = P V.
++// All GEMMs run on the fp16 tensor cores via cuBLAS (fp32 accumulate); Q is scaled by 1/16 = 1/sqrt(256)
++// exactly like the scalar kernel (0.0625f is a power of two, so bf16 -> fp16 conversion stays exact for
++// normal-range values). Returns the number of leading tokens processed (0 = not applicable).
++// Only for batched-prefill tokens with sparse_idx != nullptr (DSA top-k mask); kv must be BF16.
++int launch_mqa_prefill_dense(void* cublas_handle, const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
++                             const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
++                             int pos_start, int T, int n_heads, cudaStream_t st) {
++#if defined(STRATA_USE_HIP)
++    (void)cublas_handle; (void)q; (void)k_cache; (void)v_cache; (void)sparse_idx; (void)topk; (void)out;
++    (void)pos_start; (void)T; (void)n_heads; (void)st;
++    return 0;
++#else
++    static const int dense_on = []() { const char* e = std::getenv("NCX_MQA_DENSE"); return !e || std::atoi(e) != 0; }();
++    if (!dense_on || n_heads != 16 || T < 16 || !cublas_handle || sparse_idx == nullptr) return 0;
++    static int maxkv = -1, chunk = -1;
++    if (maxkv < 0) {
++        maxkv = 4096;
++        if (const char* e = std::getenv("NCX_MQA_DENSE_MAXKV")) maxkv = std::atoi(e);
++        if (maxkv > 4096) maxkv = 4096;
++        if (maxkv < 64) maxkv = 64;
++    }
++    if (chunk < 0) {
++        chunk = 64;
++        if (const char* e = std::getenv("NCX_MQA_DENSE_CHUNK")) chunk = std::atoi(e);
++        if (chunk < 8) chunk = 8;
++        if (chunk > 128) chunk = 128;
++    }
++    int dense_t = T;
++    if (pos_start + T > maxkv) dense_t = maxkv - pos_start;
++    if (dense_t < 16) return 0;
++    if (dense_t < T && T - dense_t <= 8) dense_t = T - 9;  // keep a >8-token remainder for launch_mqa_prefill_whole_row
++    if (dense_t < 16) return 0;
++
++    const int kv_alloc = std::min(maxkv, pos_start + dense_t);
++    const int Mmax = chunk * n_heads;
++    static __half *s_q16 = nullptr, *s_k16 = nullptr, *s_v16 = nullptr, *s_p16 = nullptr;
++    static float *s_s32 = nullptr, *s_o32 = nullptr;
++    static uint8_t* s_mask = nullptr;
++    static size_t c_q = 0, c_k = 0, c_s = 0, c_p = 0, c_o = 0, c_m = 0;
++    const size_t nq = (size_t)Mmax * 256 * sizeof(__half);
++    const size_t nk = (size_t)kv_alloc * 256 * sizeof(__half);
++    const size_t ns = (size_t)Mmax * kv_alloc * sizeof(float);
++    const size_t np = (size_t)Mmax * kv_alloc * sizeof(__half);
++    const size_t no = (size_t)Mmax * 256 * sizeof(float);
++    const size_t nm = (size_t)chunk * kv_alloc;
++    if (c_q < nq) { if (s_q16) cudaFree(s_q16); if (cudaMalloc(&s_q16, nq) != cudaSuccess) { s_q16 = nullptr; return 0; } c_q = nq; }
++    if (c_k < nk) {
++        if (s_k16) cudaFree(s_k16); if (s_v16) cudaFree(s_v16); s_k16 = s_v16 = nullptr;
++        if (cudaMalloc(&s_k16, nk) != cudaSuccess) return 0;
++        if (cudaMalloc(&s_v16, nk) != cudaSuccess) { cudaFree(s_k16); s_k16 = nullptr; return 0; }
++        c_k = nk;
++    }
++    if (c_s < ns) { if (s_s32) cudaFree(s_s32); if (cudaMalloc(&s_s32, ns) != cudaSuccess) { s_s32 = nullptr; return 0; } c_s = ns; }
++    if (c_p < np) { if (s_p16) cudaFree(s_p16); if (cudaMalloc(&s_p16, np) != cudaSuccess) { s_p16 = nullptr; return 0; } c_p = np; }
++    if (c_o < no) { if (s_o32) cudaFree(s_o32); if (cudaMalloc(&s_o32, no) != cudaSuccess) { s_o32 = nullptr; return 0; } c_o = no; }
++    if (c_m < nm) { if (s_mask) cudaFree(s_mask); if (cudaMalloc(&s_mask, nm) != cudaSuccess) { s_mask = nullptr; return 0; } c_m = nm; }
++    if (!s_q16 || !s_k16 || !s_v16 || !s_s32 || !s_p16 || !s_o32 || !s_mask) return 0;
++
++    const int nkv = kv_alloc * 256;
++    dsapp::k_mqa_dense_kv_conv<<<(nkv + 255) / 256, 256, 0, st>>>(k_cache, v_cache, s_k16, s_v16, nkv);
++
++    cublasHandle_t cb = reinterpret_cast<cublasHandle_t>(cublas_handle);
++    cublasSetStream(cb, st);
++    const float one = 1.0f, zero = 0.0f;
++    for (int t0 = 0; t0 < dense_t; t0 += chunk) {
++        const int nc = std::min(chunk, dense_t - t0);
++        const int M = nc * n_heads;
++        const int kv = std::min(kv_alloc, pos_start + t0 + nc);
++        const int nq_chunk = M * 256;
++        dsapp::k_mqa_dense_q_half<<<(nq_chunk + 255) / 256, 256, 0, st>>>(q + (size_t)t0 * n_heads * 256, s_q16, nq_chunk);
++        cudaMemsetAsync(s_mask, 0, (size_t)nc * kv, st);
++        const int tot = nc * topk;
++        dsapp::k_mqa_dense_mask_scatter<<<(tot + 255) / 256, 256, 0, st>>>(sparse_idx, t0, nc, topk, kv, s_mask);
++        cublasStatus_t rs = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, kv, M, 256, &one, s_k16, CUDA_R_16F, 256,
++                                         s_q16, CUDA_R_16F, 256, &zero, s_s32, CUDA_R_32F, kv,
++                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
++        if (rs != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] dense mqa QK gemm failed (%d) kv=%d M=%d\n", (int)rs, kv, M); return 0; }
++        dsapp::k_mqa_dense_softmax<<<M, 256, 0, st>>>(s_s32, kv, s_mask, t0, pos_start, n_heads, s_p16);
++        rs = cublasGemmEx(cb, CUBLAS_OP_N, CUBLAS_OP_N, 256, M, kv, &one, s_v16, CUDA_R_16F, 256,
++                          s_p16, CUDA_R_16F, kv, &zero, s_o32, CUDA_R_32F, 256,
++                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
++        if (rs != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] dense mqa PV gemm failed (%d) kv=%d M=%d\n", (int)rs, kv, M); return 0; }
++        dsapp::k_mqa_dense_out_bf16<<<(nq_chunk + 255) / 256, 256, 0, st>>>(s_o32, out + (size_t)t0 * n_heads * 256, nq_chunk);
++    }
++    return dense_t;
++#endif
++}
++
+ __global__ void k_logit_hist_topk(const float* __restrict__ logits, int vocab, const float* __restrict__ d_max_val,
+                                   uint32_t* __restrict__ d_hist) {
+     __shared__ uint32_t sh[256];
+@@ -2767,7 +2864,6 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
+     k_pack_6_bf16<<<dim3((tot + 255) / 256, T), 256, 0, st>>>(a0, n0, a1, n1, a2, n2, a3, n3, a4, n4, a5, n5, dst, T);
+ }
+ 
+-// ============================================================================
+ // Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
+ // ============================================================================
+ struct KvHotCacheMeta {
+@@ -2988,4 +3084,218 @@ void launch_kv_hot_scatter_staged(const void* d_stg_k, const void* d_stg_v,
+     const int blocks = (n_rows < 128) ? n_rows : 128;
+     k_kv_hot_scatter_staged<<<blocks, 128, 0, st>>>(d_stg_k, d_stg_v, d_res_kc, d_res_vc, d_miss_slot, n_rows, kv_rb);
+ }
++// build39: GDP prefill recurrence v2.
++//   prep: one warp per (t,h): normalized k_hat (3x128) & q_hat (128) as fp32, beta_f, decay_f, cross products.
++//   scan: 16 lanes per dv row (8 dk floats/lane), 2 dv rows per warp, 4 warps = 8 dv rows per block.
++//         Same grid (n_heads, dv/8) as the original kernel, but 4x fewer warp-shuffle reductions per token.
++// ================================================================================================
++namespace gdpr2 {
++// build40: scratch layout in fp16 halves (528 halves = 1056 B per (t,h) row, half of fp32's 2080 B):
++//   [0..383]   k_hat (3 x 128)
++//   [384..511] q_hat (128)
++//   [512..527] 7 fp32 scalars: beta0..2, c01,c02,c12, decay (stored as floats at byte 1024)
++constexpr int GS16 = 528;
++constexpr int OFF_KH = 0;
++constexpr int OFF_QH = 384;
++constexpr int OFF_SC = 512;  // in halves -> 7 floats
++
++__device__ __forceinline__ float bf2f(__nv_bfloat16 x) {
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
++    return __bfloat162float(x);
++#else
++    uint16_t raw;
++    memcpy(&raw, &x, 2);
++    return __uint_as_float(static_cast<uint32_t>(raw) << 16);
++#endif
++}
++__device__ __forceinline__ float2 bf2f2(uint32_t pair) {
++#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
++    __nv_bfloat162 b2;
++    memcpy(&b2, &pair, 4);
++    return __bfloat1622float2(b2);
++#else
++    float2 r;
++    r.x = __uint_as_float((pair & 0xFFFFu) << 16);
++    r.y = __uint_as_float(pair & 0xFFFF0000u);
++    return r;
++#endif
++}
++__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
++__device__ __forceinline__ float softp(float x) { return (x <= 20.0f) ? log1pf(expf(x)) : x; }
++__device__ __forceinline__ float red32(float v) {
++    #pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++    return v;
++}
++__device__ __forceinline__ float red16(float v) {
++    #pragma unroll
++    for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 16);
++    return v;
++}
++__device__ __forceinline__ void ld8h(const __half* p, float* o) {
++    const uint4 v = *reinterpret_cast<const uint4*>(p);
++    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
++    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
++    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
++    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
++    o[0] = f0.x; o[1] = f0.y; o[2] = f1.x; o[3] = f1.y;
++    o[4] = f2.x; o[5] = f2.y; o[6] = f3.x; o[7] = f3.y;
++}
++
++__global__ void __launch_bounds__(128) k_gdp_rec2_prep(
++    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
++    const __nv_bfloat16* __restrict__ decay_raw, const __nv_bfloat16* __restrict__ beta_raw,
++    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
++    __half* __restrict__ scr, int T, int n_heads, float decay_lb, bool prebaked) {
++    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int row = blockIdx.x * 4 + wid;
++    if (row >= T * n_heads) return;
++    const int h = row % n_heads;
++    const float neg_exp_a = prebaked ? A_log[h] : -expf(A_log[h]);
++    const float bias_h = dt_bias[h];
++    const float q_scale = rsqrtf(128.0f);
++    __half* hb = scr + (size_t)row * GS16;
++    float kh[3][4];
++    #pragma unroll
++    for (int i = 0; i < 3; ++i) {
++        const uint2 kb = reinterpret_cast<const uint2*>(k + (((size_t)row * 3 + i) * 128))[lane];
++        const float2 a = bf2f2(kb.x), b = bf2f2(kb.y);
++        const float ksq = red32(a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y);
++        const float kinv = rsqrtf(ksq + 1e-6f);
++        kh[i][0] = a.x * kinv; kh[i][1] = a.y * kinv; kh[i][2] = b.x * kinv; kh[i][3] = b.y * kinv;
++        __half2* dst = reinterpret_cast<__half2*>(hb + OFF_KH + i * 128 + lane * 4);
++        dst[0] = __floats2half2_rn(kh[i][0], kh[i][1]);
++        dst[1] = __floats2half2_rn(kh[i][2], kh[i][3]);
++    }
++    const float c01 = red32(kh[0][0] * kh[1][0] + kh[0][1] * kh[1][1] + kh[0][2] * kh[1][2] + kh[0][3] * kh[1][3]);
++    const float c02 = red32(kh[0][0] * kh[2][0] + kh[0][1] * kh[2][1] + kh[0][2] * kh[2][2] + kh[0][3] * kh[2][3]);
++    const float c12 = red32(kh[1][0] * kh[2][0] + kh[1][1] * kh[2][1] + kh[1][2] * kh[2][2] + kh[1][3] * kh[2][3]);
++    {
++        const uint2 qb = reinterpret_cast<const uint2*>(q + (size_t)row * 128)[lane];
++        const float2 a = bf2f2(qb.x), b = bf2f2(qb.y);
++        const float qsq = red32(a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y);
++        const float qinv = rsqrtf(qsq + 1e-6f) * q_scale;
++        __half2* dst = reinterpret_cast<__half2*>(hb + OFF_QH + lane * 4);
++        dst[0] = __floats2half2_rn(a.x * qinv, a.y * qinv);
++        dst[1] = __floats2half2_rn(b.x * qinv, b.y * qinv);
++    }
++    if (lane == 0) {
++        float* fl = reinterpret_cast<float*>(hb + OFF_SC);
++        fl[0] = sigm(bf2f(beta_raw[(size_t)row * 3 + 0]));
++        fl[1] = sigm(bf2f(beta_raw[(size_t)row * 3 + 1]));
++        fl[2] = sigm(bf2f(beta_raw[(size_t)row * 3 + 2]));
++        fl[3] = c01; fl[4] = c02; fl[5] = c12;
++        const float d_in = bf2f(decay_raw[row]) + bias_h;
++        fl[6] = expf(fmaxf(neg_exp_a * softp(d_in), decay_lb));
++    }
++}
++
++__global__ void __launch_bounds__(128) k_gdp_rec2_scan(
++    const __nv_bfloat16* __restrict__ v, const __half* __restrict__ scr,
++    float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
++    int T, int n_heads, int dv) {
++    const int h = blockIdx.x;
++    const int wid = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int grp = lane >> 4;
++    const int sub = lane & 15;
++    const int dv0 = blockIdx.y * 8 + wid * 2 + grp;
++    float* st_row = ssm_state + ((size_t)h * dv + dv0) * 128 + sub * 8;
++    const float4 sa = *reinterpret_cast<const float4*>(st_row);
++    const float4 sb = *reinterpret_cast<const float4*>(st_row + 4);
++    float s[8] = {sa.x, sa.y, sa.z, sa.w, sb.x, sb.y, sb.z, sb.w};
++    for (int t = 0; t < T; ++t) {
++        const __half* hb = scr + ((size_t)t * n_heads + h) * GS16;
++        const float* fl = reinterpret_cast<const float*>(hb + OFF_SC);
++        const float decay_f = fl[6];
++        #pragma unroll
++        for (int j = 0; j < 8; ++j) s[j] *= decay_f;
++        float kh[3][8];
++        #pragma unroll
++        for (int i = 0; i < 3; ++i) ld8h(hb + OFF_KH + i * 128 + sub * 8, kh[i]);
++        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
++        #pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            d0 = fmaf(s[j], kh[0][j], d0);
++            d1 = fmaf(s[j], kh[1][j], d1);
++            d2 = fmaf(s[j], kh[2][j], d2);
++        }
++        const float a0 = red16(d0), a1 = red16(d1), a2 = red16(d2);
++        const float b0 = fl[0], b1 = fl[1], b2 = fl[2];
++        const float c01 = fl[3], c02 = fl[4], c12 = fl[5];
++        const size_t vbase = (((size_t)t * n_heads + h) * 3) * (size_t)dv + dv0;
++        const float v0 = bf2f(v[vbase]);
++        const float v1 = bf2f(v[vbase + dv]);
++        const float v2 = bf2f(v[vbase + 2 * dv]);
++        const float u0 = (v0 - a0) * b0;
++        const float u1 = (v1 - a1 - u0 * c01) * b1;
++        const float u2 = (v2 - a2 - u0 * c02 - u1 * c12) * b2;
++        #pragma unroll
++        for (int j = 0; j < 8; ++j) s[j] += u0 * kh[0][j] + u1 * kh[1][j] + u2 * kh[2][j];
++        float q[8];
++        ld8h(hb + OFF_QH + sub * 8, q);
++        float o = 0.0f;
++        #pragma unroll
++        for (int j = 0; j < 8; ++j) o = fmaf(s[j], q[j], o);
++        o = red16(o);
++        if (sub == 0) out[((size_t)t * n_heads + h) * dv + dv0] = __float2bfloat16_rn(o);
++    }
++    *reinterpret_cast<float4*>(st_row) = make_float4(s[0], s[1], s[2], s[3]);
++    *reinterpret_cast<float4*>(st_row + 4) = make_float4(s[4], s[5], s[6], s[7]);
++}
++
++__global__ void k_gdp_cmp(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b, int n, float* st) {
++    float mx = 0.0f;
++    float sum = 0.0f;
++    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
++        const float d = fabsf(bf2f(a[i]) - bf2f(b[i]));
++        mx = fmaxf(mx, d);
++        sum += d;
++    }
++    #pragma unroll
++    for (int o = 16; o > 0; o >>= 1) {
++        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
++        sum += __shfl_xor_sync(0xffffffffu, sum, o);
++    }
++    __shared__ float smx[8], ssum[8];
++    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    if (lane == 0) { smx[wid] = mx; ssum[wid] = sum; }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        float m = 0.0f, s = 0.0f;
++        for (int w = 0; w < (int)(blockDim.x >> 5); ++w) { m = fmaxf(m, smx[w]); s += ssum[w]; }
++        atomicMax(reinterpret_cast<int*>(&st[0]), __float_as_int(m));
++        atomicAdd(&st[1], s);
++    }
++}
++}  // namespace gdpr2
++
++void launch_gdp_rec2_prep(const __nv_bfloat16* q, const __nv_bfloat16* k,
++                          const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
++                          const float* A_log, const float* dt_bias, float* scr,
++                          int T, int n_heads, float decay_lb, bool prebaked, cudaStream_t st) {
++    const int rows = T * n_heads;
++    gdpr2::k_gdp_rec2_prep<<<(rows + 3) / 4, 128, 0, st>>>(q, k, decay_raw, beta_raw, A_log, dt_bias,
++        reinterpret_cast<__half*>(scr), T, n_heads, decay_lb, prebaked);
++}
++
++void launch_gdp_rec2_scan(const __nv_bfloat16* v, const float* scr, float* ssm_state, __nv_bfloat16* out,
++                          int T, int n_heads, int dv, cudaStream_t st) {
++    dim3 grid(n_heads, dv / 8);
++    gdpr2::k_gdp_rec2_scan<<<grid, 128, 0, st>>>(v, reinterpret_cast<const __half*>(scr), ssm_state, out, T, n_heads, dv);
++}
++
++void launch_gdp_rec2(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
++                     const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
++                     const float* A_log, const float* dt_bias, float* ssm_state, __nv_bfloat16* out,
++                     float* scr, int T, int n_heads, int dv, float decay_lb, bool prebaked, cudaStream_t st) {
++    if ((dv & 7) != 0) return;
++    launch_gdp_rec2_prep(q, k, decay_raw, beta_raw, A_log, dt_bias, scr, T, n_heads, decay_lb, prebaked, st);
++    launch_gdp_rec2_scan(v, scr, ssm_state, out, T, n_heads, dv, st);
++}
++
++void launch_gdp_cmp(const __nv_bfloat16* a, const __nv_bfloat16* b, int n, float* stats, cudaStream_t st) {
++    gdpr2::k_gdp_cmp<<<64, 256, 0, st>>>(a, b, n, stats);
++}
++
+ }  // namespace ncx
+diff --git a/engine/src/nemochonk/ncx/ncx_kernels.hpp b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+index 8016d68ce..47c9ce7fb 100644
+--- a/engine/src/nemochonk/ncx/ncx_kernels.hpp
++++ b/engine/src/nemochonk/ncx/ncx_kernels.hpp
+@@ -158,6 +158,10 @@ bool launch_topk_det_fast_mb(const float* scores, int stride, int32_t* topk_out,
+ bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const void* k_cache, const void* v_cache,
+                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                                   int pos_start, int T, int n_heads, int sm_ver, int kv_fmt, cudaStream_t st);
++// build38: dense causal MQA prefill (cuBLAS fp16 GEMMs, BF16 KV + sparse mask; returns leading tokens handled)
++int launch_mqa_prefill_dense(void* cublas_handle, const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
++                             const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
++                             int pos_start, int T, int n_heads, cudaStream_t st);
+ // RDNA2, Q8_0 K/V, prompt chunks (ncx_hip_mqa_r2.cuh); false when it does not apply
+ bool launch_mqa_prefill_r2_q8(const __nv_bfloat16* q, const void* k_cache, const void* v_cache, const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                               int pos_start, int T, int n_heads, cudaStream_t st);
+@@ -262,6 +266,7 @@ void launch_filter_logits_batch(const float* logits, int n_rows, int vocab, floa
+ 
+ // GSQ-RCO GGUF IQ* / Q4_K / Q8_0 / R4 kernels
+ void set_gguf_iq_experts(bool on);
++void set_iq_host_codes(int c1, int c2);
+ void set_iq_dedup(bool on);
+ void prealloc_verify_scratch();
+ #if defined(STRATA_USE_HIP)
+@@ -289,7 +294,6 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
+                         const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
+                         const __nv_bfloat16* a4, int n4, const __nv_bfloat16* a5, int n5,
+                         __nv_bfloat16* dst, int T, cudaStream_t st);
+-
+ // Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
+ struct KvHotCacheMeta;
+ void launch_kv_hot_init_prefix(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int n_prefix, cudaStream_t st);
+@@ -308,4 +312,16 @@ void launch_kv_hot_plan_only(const int32_t* d_topk_in, int32_t* d_topk_out, int
+ void launch_kv_hot_scatter_staged(const void* d_stg_k, const void* d_stg_v,
+                                   void* d_res_kc, void* d_res_vc,
+                                   const int32_t* d_miss_slot, int n_rows, size_t kv_rb, cudaStream_t st);
++// build39: GDP prefill recurrence v2 (precomputed k/q normalization + 16-lane scan) and check helper
++void launch_gdp_rec2(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
++                     const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
++                     const float* A_log, const float* dt_bias, float* ssm_state, __nv_bfloat16* out,
++                     float* scr, int T, int n_heads, int dv, float decay_lb, bool prebaked, cudaStream_t st);
++void launch_gdp_rec2_prep(const __nv_bfloat16* q, const __nv_bfloat16* k,
++                          const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
++                          const float* A_log, const float* dt_bias, float* scr,
++                          int T, int n_heads, float decay_lb, bool prebaked, cudaStream_t st);
++void launch_gdp_rec2_scan(const __nv_bfloat16* v, const float* scr, float* ssm_state, __nv_bfloat16* out,
++                          int T, int n_heads, int dv, cudaStream_t st);
++void launch_gdp_cmp(const __nv_bfloat16* a, const __nv_bfloat16* b, int n, float* stats, cudaStream_t st);
+ }  // namespace ncx
+diff --git a/engine/src/nemochonk/ncx/ncx_main.cu b/engine/src/nemochonk/ncx/ncx_main.cu
+index c57615320..c070bfa36 100644
+--- a/engine/src/nemochonk/ncx/ncx_main.cu
++++ b/engine/src/nemochonk/ncx/ncx_main.cu
+@@ -271,6 +271,13 @@ static uint16_t f2bf(float f) {
+     return (uint16_t)(b >> 16);
+ }
+ 
++
++static bool g_dhost = std::getenv("NCX_DHOST") != nullptr;
++static double g_dh_acc[8] = {};
++static double g_dh_sync = 0, g_dh_cpu = 0;
++static long g_dh_n = 0;
++static const bool peer_early_sw = !std::getenv("NCX_PEER_EARLY") || std::atoi(std::getenv("NCX_PEER_EARLY")) != 0;
++
+ namespace {
+ 
+ constexpr int H = 3072, R = 3, VOCAB = 262144, LAT = 768, IDIM = 4096, NEXP = 512, TOPK = 10;
+@@ -1246,6 +1253,10 @@ struct Engine {
+     bf16 *d_gdp_fused = nullptr, *d_gdp_q = nullptr, *d_gdp_k = nullptr, *d_gdp_v = nullptr, *d_gdp_qc = nullptr, *d_gdp_kc = nullptr,
+          *d_gdp_vc = nullptr, *d_gdp_gate = nullptr, *d_gdp_decay = nullptr, *d_gdp_beta = nullptr, *d_gdp_o = nullptr, *d_gdp_onorm = nullptr;
+     void* d_gdp_wy = nullptr;
++    float* d_gdp_prep = nullptr;      // build39: GDP recurrence v2 scratch (Tmax * GDP_HEADS * 520 floats)
++    bf16* d_gdp_chk_out = nullptr;    // build39: NCX_GDP_CHK buffers
++    bf16* d_gdp_chk_state = nullptr;
++    float* d_gdp_chk_stat = nullptr;
+     // sp-pp-trunk: tokens per WY-prefill call. The call costs ~0.15 ms of mostly launch / latency per 32-token chunk batch, so a 64-token workspace made a
+     // 2048-token chunk 32 calls per GDP layer (20% of the 4090 prefill); a bigger workspace (9.3 MB per 32 tokens) cuts the calls. NCX_WY_SUB=<tokens> overrides.
+     int wy_sub() const {
+@@ -2348,10 +2359,13 @@ struct Engine {
+         const size_t c32_cap = (xs.h ? (size_t)Tcap * TOPK * IDIM : c32_elems);
+         if (!f16tc || !a16 || !c32 || !wscr || M > Tcap || w.K > 12288 || (w.K & 7)) return false;
+         __half* w16 = reinterpret_cast<__half*>(wscr);
++        pmark("t_in");
+         if (w.is_iq()) ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
+         else if (w.is_qsub()) ncx::launch_dequant_qsub_h(w.code, w.raw, w.hi, w.sd, w.su, w.N, w.K, w.fwht, w16, st);
+         else ncx::launch_dequant_q8_h(w.q, w.sc, w.N, w.K, w.fwht, w16, st);
++        pmark("t_deq");
+         ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
++        pmark("t_act");
+         cublasSetStream(cb, st);
+         const float one = 1.0f, zero = 0.0f;
+         const int nsl = (int)std::min<size_t>((size_t)w.N, (c32_cap / (size_t)M) & ~(size_t)7);
+@@ -2359,9 +2373,11 @@ struct Engine {
+             const int nn = std::min(nsl, w.N - n0);
+             const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
+                                                   c32, CUDA_R_32F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
++            pmark("t_gemm");
+             if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
+             if (yb) ncx::launch_slice_out_bf16(c32, M, nn, w.N, n0, yb, st);
+             else ncx::launch_slice_out_f32(c32, M, nn, w.N, n0, yf, st);
++            pmark("t_out");
+         }
+         return true;
+ #endif
+@@ -3771,6 +3787,15 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
+     }
+     (void)used0;
+     if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }  // upload staging is not part of the steady footprint
++    if (Tmax > 8 && d_gdp_prep == nullptr) {
++        if (cudaMalloc(&d_gdp_prep, (size_t)Tmax * GDP_HEADS * 520 * sizeof(float)) != cudaSuccess) d_gdp_prep = nullptr;
++        if (std::getenv("NCX_GDP_CHK")) {
++            const size_t stb = (size_t)GDP_HEADS * GDP_V * GDP_QK * sizeof(float);
++            if (cudaMalloc(&d_gdp_chk_out, (size_t)Tmax * DG * sizeof(bf16)) != cudaSuccess) d_gdp_chk_out = nullptr;
++            if (cudaMalloc(&d_gdp_chk_state, stb) != cudaSuccess) d_gdp_chk_state = nullptr;
++            if (cudaMalloc(&d_gdp_chk_stat, 2 * sizeof(float)) != cudaSuccess) d_gdp_chk_stat = nullptr;
++        }
++    }
+     if (defer_setup_experts) {
+         reset();
+         return true;
+@@ -5794,7 +5819,8 @@ void Engine::setup_experts() {
+     promo_pending.assign(n_moe_layers, 0);
+     for (size_t sl = 0; sl < n_moe_layers; ++sl) CK(cudaEventCreateWithFlags(&ev_promo[sl], cudaEventDisableTiming));
+     slot_promo_gen.assign((size_t)tier.nslots, 0);
+-    if (early_on && !peer) {
++    static const bool peer_early_alloc = !std::getenv("NCX_PEER_EARLY") || std::atoi(std::getenv("NCX_PEER_EARLY")) != 0;
++    if (early_on && (!peer || (peer_early_alloc && !tier.full))) {
+         d_tab_all = dalloc<ncx::ExpDesc>(total_experts);
+         h_tab_all.assign(total_experts, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
+         for (size_t sl = 0; sl < n_moe_layers; ++sl) tab_build_layer((int)sl);
+@@ -8085,6 +8111,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
+     }
+ #endif
+     ncx::set_expert_rows(T);
++    ncx::set_iq_host_codes(h_tab_meta[(size_t)base_g].c1, h_tab_meta[(size_t)base_g].c2);
+     ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
+ }
+ 
+@@ -8142,7 +8169,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+         }
+         pp.tmp_scratch.clear();
+         if (!pp.cjobs.empty()) {
+-            cpool->wait();
++            { double _s = g_dhost ? now_s() : 0; cpool->wait(); if (g_dhost && T <= 8) g_dh_cpu += now_s() - _s; }
+             if (cpu_mapped && T <= 8) {  // sp-moe: the CPU experts wrote into mapped pinned memory; the scatter kernel reads it in place (no H2D behind a promotion on the copy engine)
+                 std::memcpy(h_cpidx_m, pp.cpair.data(), pp.cpair.size() * 4);
+                 ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)pp.cjobs.size(), xs.y, st);
+@@ -8152,7 +8179,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+                 ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)pp.cjobs.size(), xs.y, st);
+             }
+         }
+-        ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
++        if (!peer) ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+         pp.active = false;
+         return;
+     }
+@@ -8173,7 +8200,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+         if (decode_like) {
+             tab_flush(l.moe_slot);
+         }
+-        pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
++        pp.early = early_on && d_tab_all && decode_like && (!peer || peer_early_sw) && taps_dir.empty() && !sub_cb;
+         CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
+         if (use_cpu || use_cpu_short) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+         ncx::launch_expert_prep(d_latent, T, xs, st);
+@@ -8184,6 +8211,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+         if (hip_kick && phase == 1) (void)cudaStreamQuery(st);
+ #endif
+         if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
++            ncx::set_iq_host_codes(h_tab_meta[(size_t)(l.moe_slot * NEXP)].c1, h_tab_meta[(size_t)(l.moe_slot * NEXP)].c2);
+ #if defined(STRATA_USE_HIP)
+             if (pack.iq_experts()) {
+                 const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
+@@ -8198,9 +8226,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+             ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+             return;
+         }
+-        CK(cudaEventSynchronize(ev_ids));
++        { double _s = g_dhost ? now_s() : 0; CK(cudaEventSynchronize(ev_ids)); if (g_dhost && T <= 8) g_dh_sync += now_s() - _s; }
+     } else {
+-        CK(cudaEventSynchronize(ev_ids));
++        { double _s = g_dhost ? now_s() : 0; CK(cudaEventSynchronize(ev_ids)); if (g_dhost && T <= 8) g_dh_sync += now_s() - _s; }
+     }
+     const double ht_b = prof ? now_s() : 0;
+     const int base_g = l.moe_slot * NEXP;
+@@ -8677,7 +8705,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
+     }
+     if (decode_like && async_promo && !cpu_list.empty()) enqueue_async_promos(l, cpu_list, bg_protect);
+     if (!cjobs.empty()) {
+-        cpool->wait();
++        { double _s = g_dhost ? now_s() : 0; cpool->wait(); if (g_dhost && T <= 8) g_dh_cpu += now_s() - _s; }
+         if (cpu_mapped && T <= 8) {
+             std::memcpy(h_cpidx_m, cpair.data(), cpair.size() * 4);
+             ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)cjobs.size(), xs.y, st);
+@@ -8959,8 +8987,32 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo, bool x_prequant, bool* wo_pr
+     const bool use_wy = (T >= 32) && !rec && !no_wy && acfg.gdp_wy && d_gdp_wy != nullptr;
+     if (!use_wy || !nc_gdp_wy_prefill(cb, d_gdp_wy, gdp_wy_bytes, d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, state.ssm,
+                                       d_gdp_o, T, gh_l, -1e30f, st, false, false)) {
+-        nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, state.ssm, d_gdp_o, T, gh_l, GDP_QK, GDP_V, GDP_HH,
+-                          -1e30f, st, rec ? g.ssm_hist : nullptr, false, false);
++        static const bool rec2_on = !std::getenv("NCX_GDP_REC2") || std::atoi(std::getenv("NCX_GDP_REC2")) != 0;
++        if (rec2_on && d_gdp_prep != nullptr && T > 8 && T <= Tmax && !rec && !sub_cb && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3) {
++            if (d_gdp_chk_out && d_gdp_chk_state && d_gdp_chk_stat) {
++                const size_t stb = (size_t)GDP_HEADS * GDP_V * GDP_QK * sizeof(float);
++                CK(cudaMemcpyAsync(d_gdp_chk_state, state.ssm, stb, cudaMemcpyDeviceToDevice, st));
++                nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, state.ssm, d_gdp_chk_out, T, gh_l, GDP_QK, GDP_V, GDP_HH,
++                                  -1e30f, st, nullptr, false, false);
++                CK(cudaMemcpyAsync(state.ssm, d_gdp_chk_state, stb, cudaMemcpyDeviceToDevice, st));
++                ncx::launch_gdp_rec2(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, state.ssm, d_gdp_o, d_gdp_prep,
++                                     T, gh_l, GDP_V, -1e30f, false, st);
++                CK(cudaMemsetAsync(d_gdp_chk_stat, 0, 2 * sizeof(float), st));
++                ncx::launch_gdp_cmp(d_gdp_o, d_gdp_chk_out, T * DG, d_gdp_chk_stat, st);
++                float hst[2] = {0.0f, 0.0f};
++                CK(cudaMemcpyAsync(hst, d_gdp_chk_stat, 2 * sizeof(float), cudaMemcpyDeviceToHost, st));
++                CK(cudaStreamSynchronize(st));
++                std::fprintf(stderr, "[gdp-chk] T=%d max=%.6g mean=%.6g\n", T, (double)hst[0], (double)hst[1] / (double)((size_t)T * DG));
++            } else {
++                ncx::launch_gdp_rec2_prep(d_gdp_qc, d_gdp_kc, pd, pb, g.A_log, g.dt_bias, d_gdp_prep, T, gh_l, -1e30f, false, st);
++                pmark("r2_prep");
++                ncx::launch_gdp_rec2_scan(d_gdp_vc, d_gdp_prep, state.ssm, d_gdp_o, T, gh_l, GDP_V, st);
++                pmark("r2_scan");
++            }
++        } else {
++            nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, state.ssm, d_gdp_o, T, gh_l, GDP_QK, GDP_V, GDP_HH,
++                              -1e30f, st, rec ? g.ssm_hist : nullptr, false, false);
++        }
+     }
+     pmark("g_rec");
+     nc_gdp_o_norm_gated(d_gdp_o, pg, g.o_norm, d_gdp_onorm, T, gh_l, GDP_V, EPS, st);
+@@ -9366,17 +9418,26 @@ void Engine::attend(Dsa& d, DsaCache& cache, int p0, int T, int row) {
+     } else if (!([&]() {
+         static const bool mqa_wr_q8 = !std::getenv("NCX_MQA_WR_Q8") || std::atoi(std::getenv("NCX_MQA_WR_Q8")) != 0;
+         if (!mqa_wr || eff_kv_is_host || T <= 8) return false;
+-#if defined(STRATA_USE_HIP)
+-        if (kv_type == NcKvType::BF16)
+-            return ncx::launch_mqa_prefill_whole_row(query, eff_kc, eff_vc, eff_sparse, DSA_TOPK, output, p0, T, ah_l, nc_device_sm_version(dev), 0, st);
+-        if (kv_type == NcKvType::Q8_0 && mqa_wr_q8)
+-            return ncx::launch_mqa_prefill_whole_row_q8(query, (const uint8_t*)eff_kc, (const uint8_t*)eff_vc, eff_sparse, DSA_TOPK, output, p0, T, ah_l, st);
+-        return false;
+-#else
+         const int smv = nc_device_sm_version(dev);
+         if (kv_type == NcKvType::Q8_0 && !mqa_wr_q8) return false;
+         const int kv_fmt = (kv_type == NcKvType::BF16) ? 0 : (kv_type == NcKvType::Q8_0 ? 1 : (kv_type == NcKvType::Q4_0 ? 2 : -1));
+         if (kv_fmt < 0) return false;
++#if defined(STRATA_USE_HIP)
++        (void)smv; (void)kv_fmt;
++        return ncx::launch_mqa_prefill_whole_row(query, eff_kc, eff_vc, eff_sparse, DSA_TOPK, output, p0, T, ah_l, smv, 0, st);
++#else
++        static const bool dense_env = !std::getenv("NCX_MQA_DENSE") || std::atoi(std::getenv("NCX_MQA_DENSE")) != 0;
++        if (dense_env && kv_fmt == 0 && T > 8 && ah_l == 16 && ATT_HD == 256) {
++            int mqa_done = ncx::launch_mqa_prefill_dense((void*)cb, query, (const __nv_bfloat16*)eff_kc, (const __nv_bfloat16*)eff_vc, eff_sparse, DSA_TOPK, output, p0, T, ah_l, st);
++            if (mqa_done >= T) return true;
++            if (mqa_done > 0) {
++                const int rem = T - mqa_done;
++                if (rem <= 8) return false;
++                return ncx::launch_mqa_prefill_whole_row(query + (size_t)mqa_done * ah_l * ATT_HD, eff_kc, eff_vc,
++                                                         eff_sparse ? eff_sparse + (size_t)mqa_done * DSA_TOPK : nullptr,
++                                                         DSA_TOPK, output + (size_t)mqa_done * ah_l * ATT_HD, p0 + mqa_done, rem, ah_l, smv, kv_fmt, st);
++            }
++        }
+         return ncx::launch_mqa_prefill_whole_row(query, eff_kc, eff_vc, eff_sparse, DSA_TOPK, output, p0, T, ah_l, smv, kv_fmt, st);
+ #endif
+     }())) {
+@@ -9535,6 +9596,7 @@ void Engine::forward(const int* ids, int T) {
+     }
+     auto run_layer = [&](Layer& l) {
+         hts(0);
++        double dht0 = g_dhost ? now_s() : 0, dht1 = 0, dht2 = 0, dht3 = 0, dht4 = 0;
+         sh_early_done = false;
+         normed_ready = false;
+         ffn_in_ready = false;
+@@ -9546,6 +9608,8 @@ void Engine::forward(const int* ids, int T) {
+                                   ((double)tier.nhot_active / (double)pack.experts.size() >= 0.98);
+         const bool spec_active = spec_env_set ? spec_on : near_res_p16;
+         const bool spec_tail = spec_active && ov && !tier.full && !direct_pin_ok && !sm120_overlap_ok && early_on && d_tab_all && taps_dir.empty();
++        static const bool peer_early_sw = !std::getenv("NCX_PEER_EARLY") || std::atoi(std::getenv("NCX_PEER_EARLY")) != 0;
++        static const bool peer_early_split = peer_early_sw && (!std::getenv("NCX_PEER_EARLY_SPLIT") || std::atoi(std::getenv("NCX_PEER_EARLY_SPLIT")) != 0);
+         const bool fuse_mix_ffn = use_wstep && l.mixer != 0 && ((ov && sh_early_on) || (!ov && (l.ffn == 1 || l.ffn == 2)));
+         // sp-trunk: L2 warm-up of the next layer's weights on a side stream (decode only), joined at the end of this layer
+         const bool pfw = use_pf && T == 1 && !prof && !sub_cb && !peer;
+@@ -9686,7 +9750,13 @@ void Engine::forward(const int* ids, int T) {
+                 }
+ #endif
+                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_topk_wts, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
+-                if (!tier.full) run_moe_pool(l, T);
++                if (!tier.full) {
++                    // peer_pf_split: prefill issues only the ids D2H + expert prep here; the host-side classification and the expert
++                    // launches happen after the mixer / shared expert kernels are queued (phase 3 in the shared-expert block below),
++                    // so the GPU0 stream never idles while the host classifies the 10*T pairs.
++                    if (T > 8 || peer_early_split) run_moe_pool(l, T, 1);
++                    else run_moe_pool(l, T);
++                }
+                 else {
+ #if defined(STRATA_USE_HIP)
+                     if (pack.iq_experts()) {
+@@ -9818,6 +9888,15 @@ void Engine::forward(const int* ids, int T) {
+             if (late_write) { if (!(dbgp & 8)) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
+             else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
+             hts(3);
++            if (peer && !tier.full && T > 8 && !defer_pool) {  // peer_pf_split: ids are ready, classify + launch this card's expert groups now
++                run_moe_pool(l, T, 3);
++                pmark("moe_experts");
++            }
++            if (peer && !tier.full && T <= 8 && peer_early_split && !defer_pool) {
++                run_moe_pool(l, T, 3);
++                run_moe_pool(l, T, 2);
++                pmark("moe_experts");
++            }
+             if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
+                 run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
+                 hts(4);
+@@ -9838,10 +9917,13 @@ void Engine::forward(const int* ids, int T) {
+                 pmark("moe_norm_up");
+             }
+             if (peer) {
++                dht4 = g_dhost ? now_s() : 0;
+                 peer->finish(l.moe_slot, T, d_topk_ids, d_topk_wts, xs, d_zroute, st);
++                pmark("peer_fin");
+                 nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
+                 if (l.up_q.is_iq()) qlin(l.up_q, d_znorm, T, d_routed_out);
+                 else bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
++                pmark("norm_up");
+                 if (sub_cb && peer_pool) {
+                     sub_cb("latent", d_latent, (size_t)T * LAT * 2);
+                     sub_cb("zroute", d_zroute, (size_t)T * LAT * 2);
+diff --git a/engine/src/nemochonk/ncx/ncx_oldtc.cuh b/engine/src/nemochonk/ncx/ncx_oldtc.cuh
+index 02ef29f90..88c893e2c 100644
+--- a/engine/src/nemochonk/ncx/ncx_oldtc.cuh
++++ b/engine/src/nemochonk/ncx/ncx_oldtc.cuh
+@@ -10,6 +10,9 @@
+ // Copyright (c) 2026 Niko1221 and the Strata contributors, SPDX-License-Identifier: MIT.
+ #pragma once
+ #include <cuda_fp16.h>
++#include <cuda_bf16.h>
++#include <cstdint>
++#include <type_traits>
+ 
+ // q8 -> FP16 [N,K] (with the inverse FWHT128 over the columns), block per row (same arithmetic as k_dequant_q8, rounded to FP16 instead of BF16)
+ __global__ void k_dequant_q8_h(const int8_t* __restrict__ q, const float* __restrict__ sc, int K, int fwht, __half* __restrict__ out) {
+@@ -32,15 +35,43 @@ void launch_dequant_q8_h(const int8_t* q, const float* sc, int N, int K, bool fw
+     k_dequant_q8_h<<<N, 128, 0, st>>>(q, sc, K, fwht ? 1 : 0, out);
+ }
+ 
++// scalar fallback (any alignment / tail)
+ __global__ void k_bf16_to_h(const __nv_bfloat16* __restrict__ x, __half* __restrict__ out, size_t n) {
+     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+     if (i < n) out[i] = __float2half_rn(fminf(fmaxf(__bfloat162float(x[i]), -65504.f), 65504.f));
+ }
++
++// sp-oldtc-glue: 8 elements per thread (16-byte loads/stores); identical arithmetic to k_bf16_to_h
++__global__ void k_bf16_to_h_vec(const __nv_bfloat16* __restrict__ x, __half* __restrict__ out, size_t n) {
++    const size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 8u;
++    if (i + 8u <= n) {
++        const uint4 xb = *reinterpret_cast<const uint4*>(x + i);
++        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xb);
++        __half2 h[4];
++        #pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            float2 f = __bfloat1622float2(xp[k]);
++            f.x = fminf(fmaxf(f.x, -65504.f), 65504.f);
++            f.y = fminf(fmaxf(f.y, -65504.f), 65504.f);
++            h[k] = __float22half2_rn(f);
++        }
++        *reinterpret_cast<uint4*>(out + i) = *reinterpret_cast<const uint4*>(h);
++    } else {
++        for (size_t j = i; j < n; ++j) out[j] = __float2half_rn(fminf(fmaxf(__bfloat162float(x[j]), -65504.f), 65504.f));
++    }
++}
+ void launch_bf16_to_h(const __nv_bfloat16* x, __half* out, size_t n, cudaStream_t st) {
+-    if (n) k_bf16_to_h<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(x, out, n);
++    if (!n) return;
++    if ((((uintptr_t)x | (uintptr_t)out) & 15u) == 0u && n >= 8u) {
++        const size_t per = (size_t)256 * 8u;
++        k_bf16_to_h_vec<<<(unsigned)((n + per - 1) / per), 256, 0, st>>>(x, out, n);
++        return;
++    }
++    k_bf16_to_h<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(x, out, n);
+ }
+ 
+ // c[M][nn] (float, the GEMM tile of the output columns n0 .. n0+nn) -> y[M][N]
++// scalar fallback
+ template <typename OutT>
+ __global__ void k_slice_out(const float* __restrict__ c, int M, int nn, int N, int n0, OutT* __restrict__ y) {
+     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+@@ -48,11 +79,47 @@ __global__ void k_slice_out(const float* __restrict__ c, int M, int nn, int N, i
+     const int m = (int)(i / nn), j = (int)(i % nn);
+     y[(size_t)m * N + n0 + j] = cvt_out<OutT>(c[i]);
+ }
+-void launch_slice_out_bf16(const float* c, int M, int nn, int N, int n0, __nv_bfloat16* y, cudaStream_t st) {
++
++// sp-oldtc-glue: 8 columns per thread, no per-element div/mod, 16-byte stores when aligned
++template <typename OutT>
++__global__ void k_slice_out_vec(const float* __restrict__ c, int M, int nn, int N, int n0, OutT* __restrict__ y) {
++    const int m = blockIdx.y;
++    const int j = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
++    if (j >= nn) return;
++    const float* src = c + (size_t)m * nn + j;
++    OutT* dst = y + (size_t)m * N + n0 + j;
++    if (j + 8 <= nn) {
++        const float4 a = *reinterpret_cast<const float4*>(src);
++        const float4 b = *reinterpret_cast<const float4*>(src + 4);
++        const float v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
++        alignas(16) OutT o[8];
++        #pragma unroll
++        for (int k = 0; k < 8; ++k) o[k] = cvt_out<OutT>(v[k]);
++        if constexpr (sizeof(OutT) == 4) {
++            *reinterpret_cast<float4*>(dst) = *reinterpret_cast<const float4*>(&o[0]);
++            *reinterpret_cast<float4*>(dst + 4) = *reinterpret_cast<const float4*>(&o[4]);
++        } else {
++            *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(&o[0]);
++        }
++    } else {
++        for (int k = 0; k < nn - j; ++k) dst[k] = cvt_out<OutT>(src[k]);
++    }
++}
++template <typename OutT>
++static void launch_slice_out_impl(const float* c, int M, int nn, int N, int n0, OutT* y, cudaStream_t st) {
++    const bool vec = (((uintptr_t)c | (uintptr_t)y) & 15u) == 0u && (nn & 7) == 0 && (N & 7) == 0 && (n0 & 7) == 0 && nn >= 8;
++    if (vec) {
++        const int bx = ((nn >> 3) + 127) / 128;
++        dim3 grid((unsigned)bx, (unsigned)M);
++        k_slice_out_vec<OutT><<<grid, 128, 0, st>>>(c, M, nn, N, n0, y);
++        return;
++    }
+     const size_t n = (size_t)M * nn;
+-    k_slice_out<__nv_bfloat16><<<(unsigned)((n + 255) / 256), 256, 0, st>>>(c, M, nn, N, n0, y);
++    k_slice_out<OutT><<<(unsigned)((n + 255) / 256), 256, 0, st>>>(c, M, nn, N, n0, y);
++}
++void launch_slice_out_bf16(const float* c, int M, int nn, int N, int n0, __nv_bfloat16* y, cudaStream_t st) {
++    launch_slice_out_impl<__nv_bfloat16>(c, M, nn, N, n0, y, st);
+ }
+ void launch_slice_out_f32(const float* c, int M, int nn, int N, int n0, float* y, cudaStream_t st) {
+-    const size_t n = (size_t)M * nn;
+-    k_slice_out<float><<<(unsigned)((n + 255) / 256), 256, 0, st>>>(c, M, nn, N, n0, y);
++    launch_slice_out_impl<float>(c, M, nn, N, n0, y, st);
+ }
+diff --git a/engine/src/nemochonk/ncx/ncx_peer.cu b/engine/src/nemochonk/ncx/ncx_peer.cu
+index f9f6ce90e..c610d7f6f 100644
+--- a/engine/src/nemochonk/ncx/ncx_peer.cu
++++ b/engine/src/nemochonk/ncx/ncx_peer.cu
+@@ -95,6 +95,30 @@ __global__ void k_accum_peer_f64(const float* __restrict__ yp, const int32_t* __
+     }
+ }
+ 
++// Prefill peer return path: pack the peer's expert rows to bf16 before the P2P copy (48 MB instead of 96 MB for a
++// 2918-token window) and read them back as bf16 in the combine.  The combined row is bf16 anyway; NCX_PEER_YBF16=0 reverts.
++static __nv_bfloat16* g_yb1 = nullptr;
++static __nv_bfloat16* g_yb0 = nullptr;
++static bool g_y_bf16 = false;
++__global__ void k_y_to_bf16(const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, long n) {
++    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
++    const long st = (long)gridDim.x * blockDim.x;
++    for (; i < n; i += st) dst[i] = __float2bfloat16_rn(src[i]);
++}
++__global__ void k_combine_peer_b16(const float* __restrict__ y0, const __nv_bfloat16* __restrict__ yp, const int32_t* __restrict__ ids,
++                                   const float* __restrict__ wts, const uint8_t* __restrict__ own1, int K10,
++                                   __nv_bfloat16* __restrict__ out) {
++    const int t = blockIdx.x;
++    for (int j = threadIdx.x; j < 768; j += blockDim.x) {
++        float acc = 0.f;
++        for (int k = 0; k < K10; ++k) {
++            const size_t p = (size_t)t * K10 + k;
++            const float v = own1[ids[p]] ? __bfloat162float(yp[p * 768 + j]) : y0[p * 768 + j];
++            acc = fmaf(v, wts[p], acc);
++        }
++        out[(size_t)t * 768 + j] = __float2bfloat16_rn(acc);
++    }
++}
+ // ---- direct mode: mailbox in pinned host memory, flags polled inside kernels ----
+ struct Mailbox {
+     uint32_t in_flag;  uint32_t pad0[31];   // written by the primary: call number whose inputs are ready
+@@ -391,6 +415,7 @@ PeerExperts::~PeerExperts() {
+     cudaFree(d_part1_); cudaFree(d_ar_sum1_);
+     cudaFree(xs1_.zp); cudaFree(xs1_.zh); cudaFree(xs1_.h); cudaFree(xs1_.a); cudaFree(xs1_.y);
+     cudaFree(xs1_.aq); cudaFree(xs1_.as);
++    if (g_yb1) { cudaFree(g_yb1); g_yb1 = nullptr; }
+ #if defined(STRATA_USE_HIP)
+     for (int i = 0; i < kPipeSlots; ++i) {
+         if (ev_out_[i]) cudaEventDestroy(ev_out_[i]);
+@@ -565,8 +590,9 @@ bool PeerExperts::init(const Pack& pack, int dev0, int dev1, int tmax, bool forc
+     direct_ = !pool;  // pool classification synchronizes the host, so never poll a mailbox
+ #if defined(STRATA_USE_HIP)
+     direct_ = false;  // direct-mode mailboxes use CUDA PTX; HIP uses the host-staged/P2P transport
++#else
++    if (const char* v = std::getenv("NCX_PEER_DIRECT")) direct_ = std::atoi(v) != 0;  // allow forcing either way, incl. direct mailbox in pool mode
+ #endif
+-    if (const char* v = std::getenv("NCX_PEER_DIRECT")) if (!std::atoi(v)) direct_ = false;
+     if (const char* v = std::getenv("NCX_NO_GRAPH")) if (std::atoi(v)) direct_ = false;
+     if (tmax < kDirectMaxT) direct_ = false;
+     timing_ = std::getenv("NCX_PEER_TIME") != nullptr;
+@@ -617,6 +643,7 @@ void PeerExperts::begin_token(int T, float clamp) {
+             launch_expert_prep(d_lat1_, T, xs1_, s1_);
+             { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
+               set_expert_rows(T);
++              set_iq_host_codes(lc1_[(size_t)slot], lc2_[(size_t)slot]);
+               launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, d_ids1_, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
+               g_probe = pr_; }
+             if (sm120_ar_) {
+@@ -687,6 +714,12 @@ bool PeerExperts::upload(const Pack& pack, const PeerPlan& plan, int first_rank,
+     }
+     d_sec0_ = d_sec[0];
+     d_sec1_ = d_sec[1];
++    lc1_.assign((size_t)(n_moe_ > 0 ? n_moe_ : 1), 0);
++    lc2_.assign((size_t)(n_moe_ > 0 ? n_moe_ : 1), 0);
++    for (int s = 0; s < n_moe_; ++s) {
++        const size_t g = (size_t)s * (size_t)n_exp_;
++        if (g < total) { lc1_[(size_t)s] = pack.experts[g].c1; lc2_[(size_t)s] = pack.experts[g].c2; }
++    }
+     // upload: blocks of ~64 MiB of local bytes per card, read with pread into pinned buffers by 4 threads per card
+     struct Blk { int r; size_t first, last; uint64_t lo, hi; };
+     std::vector<Blk> blks;
+@@ -814,6 +847,7 @@ void PeerExperts::dispatch(int slot, int T, const int32_t* d_ids0, const float*
+     if (timing_) { if (!tev1_[0][slot]) { cudaEventCreate(&tev1_[0][slot]); cudaEventCreate(&tev1_[1][slot]); } cudaEventRecord(tev1_[0][slot], s1_); }
+     { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
+       set_expert_rows(T);
++      set_iq_host_codes(lc1_[(size_t)slot], lc2_[(size_t)slot]);
+       launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, d_ids1_, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
+       g_probe = pr_; }
+     if (timing_) cudaEventRecord(tev1_[1][slot], s1_);
+@@ -875,6 +909,7 @@ void PeerExperts::dispatch_slice(int slot, int T, const int32_t* d_ids0, const f
+     if (timing_) { if (!tev1_[0][slot]) { cudaEventCreate(&tev1_[0][slot]); cudaEventCreate(&tev1_[1][slot]); } cudaEventRecord(tev1_[0][slot], s1_); }
+     { auto pr_ = g_probe; g_probe = nullptr;  // the engine probe records events on the primary stream
+       set_expert_rows(T);
++      set_iq_host_codes(lc1_[(size_t)slot], lc2_[(size_t)slot]);
+       launch_expert_pairs(d_tab1_ + (size_t)slot * n_exp_, d_ids1_, nullptr, T * 10, 10, clamp, d_e8p1_, xs1_, s1_);
+       g_probe = pr_; }
+     if (sum) k_peer_sum<<<T, 256, 0, s1_>>>(d_tab1_ + (size_t)slot * n_exp_, xs1_.y, d_ids1_, d_wts1_, 10, d_sum1_);
+@@ -900,6 +935,7 @@ void PeerExperts::run_local(int slot, int T, const int32_t* d_ids0, const __nv_b
+                             ExpertScratch& xs0, cudaStream_t st0) {
+     launch_expert_prep(d_lat0, T, xs0, st0);
+     set_expert_rows(T);
++    set_iq_host_codes(lc1_[(size_t)slot], lc2_[(size_t)slot]);
+     launch_expert_pairs(d_tab0_ + (size_t)slot * n_exp_, d_ids0, nullptr, T * 10, 10, clamp, d_e8p0, xs0, st0);
+ }
+ 
+diff --git a/engine/src/nemochonk/ncx/ncx_peer.hpp b/engine/src/nemochonk/ncx/ncx_peer.hpp
+index 839d08af3..22c830cdd 100644
+--- a/engine/src/nemochonk/ncx/ncx_peer.hpp
++++ b/engine/src/nemochonk/ncx/ncx_peer.hpp
+@@ -166,6 +166,7 @@ private:
+     bool sum_ = false;
+     bool inited_ = false;
+     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
++    std::vector<uint8_t> lc1_, lc2_;  // per MoE slot expert codes (host copy, selects the sm_75 TC prefill path)
+ 
+     // 50/50 split LM head state on peer GPU (#12512, CUDA-only)
+     bool head_on_ = false;
+diff --git a/engine/src/nemochonk/ncx/ncx_serve.inc b/engine/src/nemochonk/ncx/ncx_serve.inc
+index ce3c59ad1..ec645b4aa 100644
+--- a/engine/src/nemochonk/ncx/ncx_serve.inc
++++ b/engine/src/nemochonk/ncx/ncx_serve.inc
+@@ -1767,6 +1767,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts,
+         const char* finish = "length";
+         auto hold = strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0);
+         const double tg0 = now_s();
++        if (e.prof) {
++            e.pflush();
++            const int pfn = std::max(1, (int)(o - reused));
++            std::fprintf(stderr, "[prof] serve prefill %d tokens (per token):\n", (int)(o - reused));
++            e.pprint(pfn);
++            e.pacc.clear();
++        }
+         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
+         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
+         unsigned long long wide_cycles = 0;
+-- 
+2.55.0.windows.3
+
